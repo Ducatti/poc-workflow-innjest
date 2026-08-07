@@ -1,17 +1,152 @@
+# POC de workflow de integração: app + Inngest + Postgres + os dois lados falsos
+# da integração (core de destino e cliente que recebe o callback).
+#
+#   docker compose up -d --build
+#   → API       http://localhost:3000/docs
+#   → Inngest   http://localhost:8288
+#   → core      http://localhost:8080/_requests
+#   → callbacks http://localhost:8081/_callbacks
+#
+# Um comando, nenhum passo manual: o servidor do Inngest descobre as funções do
+# app sozinho pelo `-u` (RF-25).
 
 services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: poc
+      POSTGRES_PASSWORD: poc
+      POSTGRES_DB: poc
+    ports:
+      - '5432:5432'
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      # Cria o banco `inngest` na primeira subida (ver o bloco comentado abaixo).
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U poc -d poc']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+
+  # Core falso: o **destino** da integração.
+  core-mock:
+    build:
+      context: ./docker/core-mock
+    environment:
+      PORT: 8080
+      CORE_API_KEY: dev-key
+      # Suba para ver o retry acontecendo com calma na UI.
+      CORE_MOCK_DELAY_MS: 0
+    ports:
+      - '8080:8080'
+    restart: unless-stopped
+
+  # Cliente falso: quem **originou** o payload e recebe o callback de erro.
+  # Separado do core-mock porque são papéis opostos; junto, a demo dava a impressão
+  # de que o core recebe o callback do cliente.
+  callback-mock:
+    build:
+      context: ./docker/callback-mock
+    environment:
+      PORT: 8081
+      # Suba acima de CALLBACK_TIMEOUT_MS do app para exercitar o timeout.
+      CALLBACK_MOCK_DELAY_MS: 0
+    ports:
+      - '8081:8081'
+    restart: unless-stopped
+
+  inngest:
+    image: inngest/inngest
+    # `-u` aponta para o DNS interno do compose, NÃO para localhost: dentro deste
+    # container, localhost é ele mesmo. É o erro que custa uma hora de "por que o
+    # app não sincroniza".
+    command: 'inngest dev -u http://app:3000/api/inngest'
+    ports:
+      - '8288:8288' # APIs, Event API e painel
+      - '8289:8289' # gateway WebSocket do connect()
+    depends_on:
+      app:
+        condition: service_started
+    restart: unless-stopped
+
   app:
     build:
       context: .
       dockerfile: Dockerfile
-    ports:
-      - "3000:3000"
     environment:
-      - NODE_ENV=production
-    restart: unless-stopped
+      NODE_ENV: production
+      PORT: 3000
+      LOG_LEVEL: info
+
+      # Sem INNGEST_DEV=1 o SDK v4 assume modo cloud e falha por falta de chave.
+      INNGEST_DEV: 1
+      INNGEST_BASE_URL: http://inngest:8288
+      INNGEST_SERVE_PATH: /api/inngest
+      INNGEST_APP_ID: poc-workflow-integracao
+
+      # Troque por http://seu-core-real para apontar ao core de verdade (RF-27).
+      CORE_BASE_URL: http://core-mock:8080
+      CORE_API_KEY: dev-key
+      CORE_TIMEOUT_MS: 10000
+
+      CALLBACK_TIMEOUT_MS: 10000
+
+      # Provisionado para os próximos workflows. Nesta fase só o /health/ready usa.
+      DATABASE_URL: postgres://poc:poc@postgres:5432/poc
+    ports:
+      - '3000:3000'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      core-mock:
+        condition: service_started
+      callback-mock:
+        condition: service_started
     healthcheck:
-      test: ["CMD", "node", "-e", "require('http').get('http://localhost:3000/health', (r) => {if (r.statusCode !== 200) throw new Error(r.statusCode)})"]
+      # `fetch` e não `http.get`: sem consumir a resposta o socket fica aberto até
+      # o keep-alive do Fastify (~72s) e o processo não termina, estourando o
+      # timeout de 3s mesmo com a API respondendo.
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://localhost:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
       interval: 30s
       timeout: 3s
       retries: 3
-      start_period: 5s
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+# ─── Variante self-hosted durável ────────────────────────────────────────────
+#
+# `inngest dev` é efêmero: reiniciar o container perde o histórico de runs. Para
+# durabilidade real, troque o serviço `inngest` acima por isto e ajuste o `app`:
+#
+#   inngest:
+#     image: inngest/inngest
+#     command: 'inngest start --sdk-url http://app:3000/api/inngest'
+#     environment:
+#       INNGEST_EVENT_KEY: ${INNGEST_EVENT_KEY:?defina no .env}
+#       INNGEST_SIGNING_KEY: ${INNGEST_SIGNING_KEY:?defina no .env}
+#       INNGEST_POSTGRES_URI: postgres://poc:poc@postgres:5432/inngest
+#       # Opcional: fila em Redis em vez de memória.
+#       # INNGEST_REDIS_URI: redis://redis:6379
+#     ports: ['8288:8288', '8289:8289']
+#     depends_on:
+#       postgres: { condition: service_healthy }
+#
+#   app:
+#     environment:
+#       INNGEST_DEV: 0
+#       INNGEST_EVENT_KEY: ${INNGEST_EVENT_KEY}
+#       INNGEST_SIGNING_KEY: ${INNGEST_SIGNING_KEY}
+#
+# Gere a signing key com `openssl rand -hex 32` (hexadecimal, número par de
+# caracteres) e ponha as duas no `.env`. Declarado fora de escopo na spec.

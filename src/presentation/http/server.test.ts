@@ -1,15 +1,29 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import type { FastifyInstance } from 'fastify'
-import { buildDependencies } from '../../main/container.js'
+import { loadConfig } from '../../main/config.js'
+import { buildContainer, buildDependencies } from '../../main/container.js'
 import { buildServer } from './server.js'
 
-// Integração com o grafo REAL montado pelo composition root — exercita rotas,
-// serialização dos schemas e error handler via `app.inject()` (sem abrir porta).
+/**
+ * Config explícita em vez do ambiente da máquina: nenhuma destas rotas fala com
+ * core, Inngest ou banco de verdade — o teste exercita rotas, serialização dos
+ * schemas e error handler via `app.inject()`, sem abrir porta.
+ */
+const CONFIG = loadConfig({
+  CORE_BASE_URL: 'http://core-mock:8080',
+  CORE_API_KEY: 'dev-key',
+  DATABASE_URL: 'postgres://poc:poc@postgres:5432/poc',
+  INNGEST_DEV: '1',
+})
+
+// Integração com o grafo REAL montado pelo composition root.
 describe('HTTP', () => {
   let app: FastifyInstance
 
   beforeAll(async () => {
-    app = await buildServer(buildDependencies(), { logger: false })
+    app = await buildServer(buildDependencies(CONFIG, buildContainer(CONFIG)), {
+      logger: false,
+    })
     await app.ready()
   })
 
@@ -81,9 +95,16 @@ describe('HTTP', () => {
       const spec = res.json()
 
       expect(res.statusCode).toBe(200)
-      expect(spec.info.title).toBe('Fastify DI API')
+      expect(spec.info.title).toBe('POC Workflow de Integração')
       expect(Object.keys(spec.paths)).toEqual(
-        expect.arrayContaining(['/health', '/products', '/products/{id}'])
+        expect.arrayContaining([
+          '/health',
+          '/health/ready',
+          '/products',
+          '/products/{id}',
+          '/integracoes/produtos',
+          '/integracoes/precos',
+        ])
       )
     })
 
@@ -91,8 +112,22 @@ describe('HTTP', () => {
       const res = await app.inject({ method: 'GET', url: '/docs/json' })
 
       expect(Object.keys(res.json().components.schemas)).toEqual(
-        expect.arrayContaining(['Product', 'ProductResponse', 'ErrorResponse'])
+        expect.arrayContaining([
+          'Product',
+          'ProductResponse',
+          'ErrorResponse',
+          'IntegracaoProdutosBody',
+          'IntegracaoPrecosBody',
+          'IntegracaoProdutosAceita',
+          'ProntidaoResponse',
+        ])
       )
+    })
+
+    it('o endpoint do Inngest não aparece no contrato público', async () => {
+      const res = await app.inject({ method: 'GET', url: '/docs/json' })
+
+      expect(Object.keys(res.json().paths)).not.toContain('/api/inngest')
     })
   })
 })

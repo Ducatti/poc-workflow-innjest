@@ -6,12 +6,17 @@ WORKDIR /app
 # Copy package files
 COPY package*.json ./
 
-# Install dependencies
-RUN npm ci
+# Install dependencies.
+# --ignore-scripts: o `prepare` do package.json roda `husky install`, que instala
+# git hooks. Numa imagem não há repositório git, e no estágio de runtime o husky
+# nem está presente (--omit=dev) — sem esta flag o build falha com exit 127.
+RUN npm ci --ignore-scripts
 
 # Copy source code
 COPY src ./src
-COPY tsconfig.json ./
+# tsconfig.build.json é o que `npm run build` usa (exclui os testes do dist/);
+# ele estende tsconfig.json, então os dois precisam estar aqui.
+COPY tsconfig.json tsconfig.build.json ./
 
 # Build TypeScript
 RUN npm run build
@@ -29,7 +34,7 @@ RUN addgroup -g 1001 -S nodejs && \
 COPY package*.json ./
 
 # Install only production dependencies
-RUN npm ci --omit=dev && \
+RUN npm ci --omit=dev --ignore-scripts && \
     npm cache clean --force
 
 # Copy compiled application from builder stage
@@ -41,9 +46,12 @@ USER nodejs
 # Expose port
 EXPOSE 3000
 
-# Health check
+# Health check.
+# `fetch` e não `http.get`: sem consumir o corpo da resposta, o socket fica aberto
+# até o keep-alive do Fastify (~72s) e o processo não termina — o healthcheck
+# estourava o timeout e o container reportava unhealthy mesmo com a API de pé.
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-    CMD node -e "require('http').get('http://localhost:3000/health', (r) => {if (r.statusCode !== 200) throw new Error(r.statusCode)})"
+    CMD node -e "fetch('http://localhost:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 
 # Start application
 CMD ["node", "dist/main/main.js"]

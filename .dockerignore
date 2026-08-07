@@ -13,3 +13,9 @@ dist
 .github
 .editorconfig
 Dockerfile
+docker-compose.yml
+# Documentação e prompts não vão para a imagem: não são executáveis e invalidariam
+# a camada de build a cada edição de spec.
+specs
+prompts
+docs

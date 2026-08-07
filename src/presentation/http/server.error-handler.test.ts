@@ -4,7 +4,7 @@ import {
   DomainError,
   InvalidProductError,
 } from '../../domain/errors/domain.errors.js'
-import { createAppDependencies, createLoggerSpy } from '../../test/fakes.js'
+import { createAppDependenciesCom, createLoggerSpy } from '../../test/fakes.js'
 import { buildServer } from './server.js'
 
 class UnmappedDomainError extends DomainError {
@@ -25,7 +25,7 @@ function buildFailingServer(failure: () => never) {
 
   return {
     logger,
-    app: buildServer(createAppDependencies(repository, logger), {
+    app: buildServer(createAppDependenciesCom(repository, logger), {
       logger: false,
     }),
   }
