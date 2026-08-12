@@ -9,7 +9,18 @@ import tseslint from 'typescript-eslint'
  *   infrastructure┘
  * Só `main/` (composition root) pode importar de todas as camadas.
  */
-const FRAMEWORKS = ['fastify', '@fastify/*', 'tsyringe', 'pino', '@sinclair/*']
+const FRAMEWORKS = [
+  'fastify',
+  '@fastify/*',
+  'tsyringe',
+  'pino',
+  '@sinclair/*',
+  // Sem estas duas linhas o port StepRunner é decorativo: nada impediria um use
+  // case de importar `step` direto e amarrar a regra de negócio ao motor.
+  'inngest',
+  'inngest/*',
+  'pg',
+]
 
 function layerBoundary(files, forbidden, message) {
   return {
@@ -49,6 +60,22 @@ export default tseslint.config(
       ],
       '@typescript-eslint/no-explicit-any': 'warn',
       'no-console': 'off',
+    },
+  },
+
+  {
+    // O core falso do compose é Node puro fora de `src/`: não passa pelo lint de
+    // camadas nem pelo type-info, mas continua sendo lintado de verdade — daí
+    // declarar os globais em vez de simplesmente ignorá-lo.
+    files: ['docker/**/*.mjs'],
+    languageOptions: {
+      globals: {
+        Buffer: 'readonly',
+        URL: 'readonly',
+        console: 'readonly',
+        process: 'readonly',
+        setTimeout: 'readonly',
+      },
     },
   },
 

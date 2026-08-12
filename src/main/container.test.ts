@@ -1,43 +1,115 @@
 import { describe, it, expect } from 'vitest'
+import { EnfileirarIntegracaoPrecosUseCase } from '../application/use-cases/enfileirar-integracao-precos.usecase.js'
+import { EnfileirarIntegracaoProdutosUseCase } from '../application/use-cases/enfileirar-integracao-produtos.usecase.js'
 import { GetProductUseCase } from '../application/use-cases/get-product.usecase.js'
+import { IntegrarPrecosUseCase } from '../application/use-cases/integrar-precos.usecase.js'
+import { IntegrarProdutosUseCase } from '../application/use-cases/integrar-produtos.usecase.js'
 import { ListProductsUseCase } from '../application/use-cases/list-products.usecase.js'
+import { VerificarProntidaoUseCase } from '../application/use-cases/verificar-prontidao.usecase.js'
 import { ProductNotFoundError } from '../domain/errors/domain.errors.js'
+import { ClientCallbackHttpGateway } from '../infrastructure/http/client-callback.gateway.js'
+import { CoreHttpGateway } from '../infrastructure/http/core.gateway.js'
 import { PinoLogger } from '../infrastructure/logging/pino.logger.js'
 import { ProductMemoryRepository } from '../infrastructure/persistence/product.memory.repository.js'
-import { buildContainer, buildDependencies } from './container.js'
-import { GET_PRODUCT, LIST_PRODUCTS, LOGGER, PRODUCT_REPOSITORY } from './tokens.js'
+import { ID_FUNCAO_PRECOS } from '../presentation/inngest/functions/integracao-precos.function.js'
+import { ID_FUNCAO_PRODUTOS } from '../presentation/inngest/functions/integracao-produtos.function.js'
+import { InngestIntegrationQueue } from '../presentation/inngest/integration-queue.adapter.js'
+import { loadConfig } from './config.js'
+import { buildApp, buildContainer, buildDependencies } from './container.js'
+import {
+  CLIENT_CALLBACK_GATEWAY,
+  CORE_PRECO_GATEWAY,
+  CORE_PRODUTO_GATEWAY,
+  DATABASE_PROBE,
+  ENFILEIRAR_PRECOS,
+  ENFILEIRAR_PRODUTOS,
+  GET_PRODUCT,
+  INTEGRAR_PRECOS,
+  INTEGRAR_PRODUTOS,
+  INTEGRATION_QUEUE,
+  LIST_PRODUCTS,
+  LOGGER,
+  POSTGRES,
+  PRODUCT_REPOSITORY,
+  VERIFICAR_PRONTIDAO,
+} from './tokens.js'
+
+/**
+ * Config de teste explícita: o composition root não deve depender do ambiente da
+ * máquina de quem roda a suíte.
+ */
+const CONFIG = loadConfig({
+  CORE_BASE_URL: 'http://core-mock:8080',
+  CORE_API_KEY: 'dev-key',
+  DATABASE_URL: 'postgres://poc:poc@postgres:5432/poc',
+  INNGEST_DEV: '1',
+})
 
 describe('composition root', () => {
   it('resolve cada token para a implementação registrada', () => {
-    const c = buildContainer()
+    const c = buildContainer(CONFIG)
 
     expect(c.resolve(LOGGER)).toBeInstanceOf(PinoLogger)
     expect(c.resolve(PRODUCT_REPOSITORY)).toBeInstanceOf(ProductMemoryRepository)
     expect(c.resolve(LIST_PRODUCTS)).toBeInstanceOf(ListProductsUseCase)
     expect(c.resolve(GET_PRODUCT)).toBeInstanceOf(GetProductUseCase)
+    expect(c.resolve(CORE_PRODUTO_GATEWAY)).toBeInstanceOf(CoreHttpGateway)
+    expect(c.resolve(CORE_PRECO_GATEWAY)).toBeInstanceOf(CoreHttpGateway)
+    expect(c.resolve(CLIENT_CALLBACK_GATEWAY)).toBeInstanceOf(
+      ClientCallbackHttpGateway
+    )
+    expect(c.resolve(INTEGRATION_QUEUE)).toBeInstanceOf(InngestIntegrationQueue)
+    expect(c.resolve(INTEGRAR_PRODUTOS)).toBeInstanceOf(IntegrarProdutosUseCase)
+    expect(c.resolve(INTEGRAR_PRECOS)).toBeInstanceOf(IntegrarPrecosUseCase)
+    expect(c.resolve(ENFILEIRAR_PRODUTOS)).toBeInstanceOf(
+      EnfileirarIntegracaoProdutosUseCase
+    )
+    expect(c.resolve(ENFILEIRAR_PRECOS)).toBeInstanceOf(
+      EnfileirarIntegracaoPrecosUseCase
+    )
+    expect(c.resolve(VERIFICAR_PRONTIDAO)).toBeInstanceOf(
+      VerificarProntidaoUseCase
+    )
   })
 
-  it('logger e repositório são singletons dentro do mesmo container', () => {
-    const c = buildContainer()
+  it('o mesmo adaptador do core atende os dois ports', () => {
+    const c = buildContainer(CONFIG)
+
+    expect(c.resolve(CORE_PRODUTO_GATEWAY)).toBe(c.resolve(CORE_PRECO_GATEWAY))
+  })
+
+  it('o probe do banco é a fatia do adaptador Postgres', () => {
+    const c = buildContainer(CONFIG)
+
+    expect(c.resolve(DATABASE_PROBE)).toBe(c.resolve(POSTGRES))
+  })
+
+  it('logger, repositório e gateways são singletons no mesmo container', () => {
+    const c = buildContainer(CONFIG)
 
     expect(c.resolve(LOGGER)).toBe(c.resolve(LOGGER))
     expect(c.resolve(PRODUCT_REPOSITORY)).toBe(c.resolve(PRODUCT_REPOSITORY))
+    expect(c.resolve(INTEGRATION_QUEUE)).toBe(c.resolve(INTEGRATION_QUEUE))
   })
 
   it('cada buildContainer devolve um grafo isolado', () => {
     // É isto que permite um teste montar seu próprio grafo sem vazar registros.
-    expect(buildContainer().resolve(LOGGER)).not.toBe(
-      buildContainer().resolve(LOGGER)
+    expect(buildContainer(CONFIG).resolve(LOGGER)).not.toBe(
+      buildContainer(CONFIG).resolve(LOGGER)
     )
   })
 
   it('buildDependencies entrega o grafo pronto para o adaptador HTTP', async () => {
-    const deps = buildDependencies()
+    const deps = buildDependencies(CONFIG, buildContainer(CONFIG))
 
     expect(Object.keys(deps).sort()).toEqual([
+      'enfileirarPrecos',
+      'enfileirarProdutos',
       'getProduct',
+      'inngest',
       'listProducts',
       'logger',
+      'verificarProntidao',
     ])
     await expect(deps.listProducts.execute()).resolves.toHaveLength(3)
     await expect(deps.getProduct.execute({ id: '2' })).resolves.toMatchObject({
@@ -45,11 +117,41 @@ describe('composition root', () => {
     })
   })
 
+  it('registra as duas funções de workflow, com os ids esperados', () => {
+    const deps = buildDependencies(CONFIG, buildContainer(CONFIG))
+
+    // Esquecer uma função aqui só aparece em runtime: o evento é publicado e
+    // nunca dispara nada. Daí o teste.
+    expect(deps.inngest.functions).toHaveLength(2)
+    expect(deps.inngest.functions.map(f => f.id())).toEqual([
+      ID_FUNCAO_PRODUTOS,
+      ID_FUNCAO_PRECOS,
+    ])
+    expect(deps.inngest.servePath).toBe('/api/inngest')
+  })
+
+  it('o publisher e o serve() compartilham o mesmo cliente', () => {
+    const c = buildContainer(CONFIG)
+    const deps = buildDependencies(CONFIG, c)
+
+    // Cliente diferente entre as metades significaria evento publicado num
+    // servidor e função registrada em outro.
+    expect(deps.inngest.client).toBe(buildDependencies(CONFIG, c).inngest.client)
+  })
+
   it('a cadeia use case -> repositório está de fato ligada', async () => {
-    const deps = buildDependencies()
+    const deps = buildDependencies(CONFIG, buildContainer(CONFIG))
 
     await expect(deps.getProduct.execute({ id: '999' })).rejects.toBeInstanceOf(
       ProductNotFoundError
     )
+  })
+
+  it('buildApp monta config, container e dependências de uma vez', async () => {
+    const app = buildApp(CONFIG)
+
+    expect(app.config).toBe(CONFIG)
+    expect(app.dependencies.inngest.functions).toHaveLength(2)
+    expect(typeof app.close).toBe('function')
   })
 })

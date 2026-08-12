@@ -9,6 +9,19 @@ import type { ErrorResponse } from './schemas/product.schemas.js'
 const STATUS_BY_DOMAIN_CODE: Readonly<Record<string, number>> = {
   PRODUCT_NOT_FOUND: 404,
   INVALID_PRODUCT: 400,
+
+  // Erros de validação de integração. Chegam a esta borda só se algum caminho
+  // síncrono os levantar — no fluxo normal eles acontecem dentro do workflow e
+  // viram callback, não resposta HTTP.
+  PAYLOAD_INVALIDO: 400,
+  ARTIGO_INVALIDO: 400,
+  SKU_INVALIDO: 400,
+  PRECO_INVALIDO: 400,
+
+  // 502 e não 500: o problema é do core, não desta aplicação. Um 500 aqui faria
+  // o alerta apontar para o time errado.
+  CORE_INDISPONIVEL: 502,
+  CORE_REJEITOU_INTEGRACAO: 502,
 }
 
 export interface MappedError {

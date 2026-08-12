@@ -3,18 +3,52 @@ import {
   container,
   instanceCachingFactory,
   type DependencyContainer,
+  type InjectionToken,
 } from 'tsyringe'
+import { EnfileirarIntegracaoPrecosUseCase } from '../application/use-cases/enfileirar-integracao-precos.usecase.js'
+import { EnfileirarIntegracaoProdutosUseCase } from '../application/use-cases/enfileirar-integracao-produtos.usecase.js'
 import { GetProductUseCase } from '../application/use-cases/get-product.usecase.js'
+import { IntegrarPrecosUseCase } from '../application/use-cases/integrar-precos.usecase.js'
+import { IntegrarProdutosUseCase } from '../application/use-cases/integrar-produtos.usecase.js'
 import { ListProductsUseCase } from '../application/use-cases/list-products.usecase.js'
+import { VerificarProntidaoUseCase } from '../application/use-cases/verificar-prontidao.usecase.js'
+import { ClientCallbackHttpGateway } from '../infrastructure/http/client-callback.gateway.js'
+import { CoreHttpGateway } from '../infrastructure/http/core.gateway.js'
 import { PinoLogger } from '../infrastructure/logging/pino.logger.js'
+import { createPostgresAdapter } from '../infrastructure/persistence/postgres.pool.js'
 import { ProductMemoryRepository } from '../infrastructure/persistence/product.memory.repository.js'
 import type { AppDependencies } from '../presentation/http/server.js'
 import {
+  createInngestClient,
+  type InngestClient,
+} from '../presentation/inngest/client.js'
+import { buildInngestFunctions } from '../presentation/inngest/functions/index.js'
+import { InngestIntegrationQueue } from '../presentation/inngest/integration-queue.adapter.js'
+import { loadConfig, type AppConfig } from './config.js'
+import {
+  CLIENT_CALLBACK_GATEWAY,
+  CORE_PRECO_GATEWAY,
+  CORE_PRODUTO_GATEWAY,
+  DATABASE_PROBE,
+  ENFILEIRAR_PRECOS,
+  ENFILEIRAR_PRODUTOS,
   GET_PRODUCT,
+  INTEGRAR_PRECOS,
+  INTEGRAR_PRODUTOS,
+  INTEGRATION_QUEUE,
   LIST_PRODUCTS,
   LOGGER,
+  POSTGRES,
   PRODUCT_REPOSITORY,
+  VERIFICAR_PRONTIDAO,
 } from './tokens.js'
+
+/**
+ * Token privado: o cliente do Inngest não implementa port de ninguém — é detalhe
+ * de montagem, e fica aqui em vez de em `tokens.ts` para nenhuma outra camada
+ * sequer conseguir pedi-lo.
+ */
+const INNGEST_CLIENT: InjectionToken<InngestClient> = Symbol('InngestClient')
 
 /**
  * Composition root: o único lugar que conhece implementações concretas.
@@ -26,8 +60,12 @@ import {
  *
  * Cada chamada devolve um container filho novo, então um teste pode montar um
  * grafo isolado sem vazar registros para os outros.
+ *
+ * É aqui — e só aqui — que os dois adaptadores de entrada se encontram: o mesmo
+ * cliente do Inngest serve o publisher (`InngestIntegrationQueue`, usado pelas
+ * rotas de ingestão) e o `serve()` (registrado pelo servidor HTTP).
  */
-export function buildContainer(): DependencyContainer {
+export function buildContainer(config: AppConfig): DependencyContainer {
   const c = container.createChildContainer()
 
   c.register(LOGGER, {
@@ -48,16 +86,138 @@ export function buildContainer(): DependencyContainer {
       new GetProductUseCase(dc.resolve(PRODUCT_REPOSITORY), dc.resolve(LOGGER)),
   })
 
+  // ─── Adaptadores de saída ──────────────────────────────────────────────────
+
+  // Um adaptador, dois ports: a divisão em CoreProduto/CorePreco é do consumidor.
+  const coreGateway = instanceCachingFactory(
+    (dc: DependencyContainer) =>
+      new CoreHttpGateway(config.core, dc.resolve(LOGGER))
+  )
+  c.register(CORE_PRODUTO_GATEWAY, { useFactory: coreGateway })
+  c.register(CORE_PRECO_GATEWAY, { useFactory: coreGateway })
+
+  c.register(CLIENT_CALLBACK_GATEWAY, {
+    useFactory: instanceCachingFactory(
+      dc => new ClientCallbackHttpGateway(config.callback, dc.resolve(LOGGER))
+    ),
+  })
+
+  c.register(POSTGRES, {
+    useFactory: instanceCachingFactory(dc =>
+      createPostgresAdapter(config.database, dc.resolve(LOGGER))
+    ),
+  })
+  c.register(DATABASE_PROBE, { useFactory: dc => dc.resolve(POSTGRES) })
+
+  // ─── Adaptador Inngest ────────────────────────────────────────────────────
+
+  c.register(INNGEST_CLIENT, {
+    useFactory: instanceCachingFactory(dc =>
+      createInngestClient(config.inngest, dc.resolve(LOGGER))
+    ),
+  })
+
+  c.register(INTEGRATION_QUEUE, {
+    useFactory: instanceCachingFactory(
+      dc => new InngestIntegrationQueue(dc.resolve(INNGEST_CLIENT))
+    ),
+  })
+
+  // ─── Use cases de integração ──────────────────────────────────────────────
+
+  c.register(INTEGRAR_PRODUTOS, {
+    useFactory: dc =>
+      new IntegrarProdutosUseCase(
+        dc.resolve(CORE_PRODUTO_GATEWAY),
+        dc.resolve(CLIENT_CALLBACK_GATEWAY),
+        dc.resolve(LOGGER)
+      ),
+  })
+
+  c.register(INTEGRAR_PRECOS, {
+    useFactory: dc =>
+      new IntegrarPrecosUseCase(
+        dc.resolve(CORE_PRECO_GATEWAY),
+        dc.resolve(CLIENT_CALLBACK_GATEWAY),
+        dc.resolve(LOGGER)
+      ),
+  })
+
+  c.register(ENFILEIRAR_PRODUTOS, {
+    useFactory: dc =>
+      new EnfileirarIntegracaoProdutosUseCase(
+        dc.resolve(INTEGRATION_QUEUE),
+        dc.resolve(LOGGER)
+      ),
+  })
+
+  c.register(ENFILEIRAR_PRECOS, {
+    useFactory: dc =>
+      new EnfileirarIntegracaoPrecosUseCase(
+        dc.resolve(INTEGRATION_QUEUE),
+        dc.resolve(LOGGER)
+      ),
+  })
+
+  c.register(VERIFICAR_PRONTIDAO, {
+    useFactory: dc =>
+      new VerificarProntidaoUseCase(
+        dc.resolve(DATABASE_PROBE),
+        dc.resolve(LOGGER)
+      ),
+  })
+
   return c
 }
 
 /** Resolve o grafo uma vez; daqui pra frente tudo é passado por parâmetro. */
 export function buildDependencies(
-  c: DependencyContainer = buildContainer()
+  config: AppConfig,
+  c: DependencyContainer
 ): AppDependencies {
+  const logger = c.resolve(LOGGER)
+  const client = c.resolve(INNGEST_CLIENT)
+
   return {
-    logger: c.resolve(LOGGER),
+    logger,
     listProducts: c.resolve(LIST_PRODUCTS),
     getProduct: c.resolve(GET_PRODUCT),
+    enfileirarProdutos: c.resolve(ENFILEIRAR_PRODUTOS),
+    enfileirarPrecos: c.resolve(ENFILEIRAR_PRECOS),
+    verificarProntidao: c.resolve(VERIFICAR_PRONTIDAO),
+    inngest: {
+      client,
+      // Lista explícita: nada descobre função sozinho. Função nova que não entre
+      // em buildInngestFunctions simplesmente não é registrada no Inngest.
+      functions: buildInngestFunctions({
+        client,
+        integrarProdutos: c.resolve(INTEGRAR_PRODUTOS),
+        integrarPrecos: c.resolve(INTEGRAR_PRECOS),
+        logger,
+      }),
+      servePath: config.inngest.servePath,
+    },
+  }
+}
+
+export interface App {
+  config: AppConfig
+  container: DependencyContainer
+  dependencies: AppDependencies
+  /** Fecha o que precisa ser fechado no shutdown. */
+  close(): Promise<void>
+}
+
+/** Ponto único de montagem, usado por `main.ts`. */
+export function buildApp(config: AppConfig = loadConfig()): App {
+  const c = buildContainer(config)
+
+  return {
+    config,
+    container: c,
+    dependencies: buildDependencies(config, c),
+    close: async () => {
+      await c.resolve(POSTGRES).close()
+    },
   }
 }
