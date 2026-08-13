@@ -35,8 +35,34 @@ export interface CallbackConfig {
   readonly timeoutMs: number
 }
 
+export interface SementeEstoque {
+  readonly sku: string
+  readonly quantidade: number
+}
+
 export interface DatabaseConfig {
   readonly url: string
+  /** Estoque inicial da demonstração. Vazio em produção. */
+  readonly sementeEstoque: readonly SementeEstoque[]
+}
+
+export interface EmissorFiscalConfig {
+  readonly baseUrl: string
+  readonly apiKey: string
+  readonly timeoutMs: number
+  /** URL desta aplicação para onde o emissor devolve o veredito. */
+  readonly retornoUrl: string
+}
+
+export interface VendaConfig {
+  /**
+   * Prazo de espera pelo autorizador, no formato do `ms` (`'30s'`, `'15m'`).
+   *
+   * É env e não constante porque a demonstração do caminho de contingência
+   * precisa dele curto — esperar quinze minutos para ver o timeout acontecer
+   * não é uma demo, é uma pausa para o café.
+   */
+  readonly prazoNotaFiscal: string
 }
 
 export interface AppConfig {
@@ -48,6 +74,8 @@ export interface AppConfig {
   readonly core: CoreConfig
   readonly callback: CallbackConfig
   readonly database: DatabaseConfig
+  readonly emissorFiscal: EmissorFiscalConfig
+  readonly venda: VendaConfig
 }
 
 type Env = Record<string, string | undefined>
@@ -63,6 +91,9 @@ const DEFAULTS = {
   INNGEST_SERVE_PATH: '/api/inngest',
   CORE_TIMEOUT_MS: '10000',
   CALLBACK_TIMEOUT_MS: '10000',
+  FISCAL_TIMEOUT_MS: '10000',
+  VENDA_PRAZO_NOTA: '15m',
+  ESTOQUE_SEED: '',
 } as const satisfies Env
 
 function texto(env: Env, chave: keyof typeof DEFAULTS): string {
@@ -85,13 +116,48 @@ function booleano(env: Env, chave: keyof typeof DEFAULTS): boolean {
 }
 
 /**
+ * `ESTOQUE_SEED=SKU-A:50,SKU-B:10` → `[{ sku: 'SKU-A', quantidade: 50 }, …]`.
+ *
+ * Entrada malformada derruba o boot em vez de ser ignorada em silêncio: um seed
+ * que "não pegou" viraria `SKU_SEM_ESTOQUE` na primeira venda da demo, com o
+ * sintoma a três camadas de distância da causa.
+ */
+export function lerSementeEstoque(bruto: string): readonly SementeEstoque[] {
+  return bruto
+    .split(',')
+    .map(parte => parte.trim())
+    .filter(parte => parte !== '')
+    .map(parte => {
+      const [sku, quantidade] = parte.split(':')
+      const valor = Number(quantidade)
+
+      if (!sku?.trim() || !Number.isFinite(valor) || valor < 0) {
+        throw new Error(
+          `ESTOQUE_SEED inválido em "${parte}" (esperado <sku>:<quantidade>)`
+        )
+      }
+
+      return { sku: sku.trim(), quantidade: valor }
+    })
+}
+
+/**
  * Acumula tudo que falta antes de lançar. Descobrir as três variáveis ausentes
  * numa mensagem é melhor do que em três restarts.
  */
 export function loadConfig(env: Env = process.env): AppConfig {
   const isDev = booleano(env, 'INNGEST_DEV')
 
-  const obrigatorias = ['CORE_BASE_URL', 'CORE_API_KEY', 'DATABASE_URL']
+  const obrigatorias = [
+    'CORE_BASE_URL',
+    'CORE_API_KEY',
+    'DATABASE_URL',
+    'FISCAL_BASE_URL',
+    'FISCAL_API_KEY',
+    // Sem ela o emissor não sabe para onde devolver a nota, e toda run ficaria
+    // suspensa até o prazo — a falha mais cara de diagnosticar deste workflow.
+    'FISCAL_RETORNO_URL',
+  ]
   // Em modo cloud o SDK v4 exige as chaves; em dev o servidor local dispensa.
   if (!isDev) {
     obrigatorias.push('INNGEST_EVENT_KEY', 'INNGEST_SIGNING_KEY')
@@ -126,6 +192,20 @@ export function loadConfig(env: Env = process.env): AppConfig {
     callback: Object.freeze({
       timeoutMs: inteiro(env, 'CALLBACK_TIMEOUT_MS'),
     }),
-    database: Object.freeze({ url: env.DATABASE_URL!.trim() }),
+    database: Object.freeze({
+      url: env.DATABASE_URL!.trim(),
+      sementeEstoque: Object.freeze(
+        lerSementeEstoque(texto(env, 'ESTOQUE_SEED'))
+      ),
+    }),
+    emissorFiscal: Object.freeze({
+      baseUrl: env.FISCAL_BASE_URL!.trim().replace(/\/+$/, ''),
+      apiKey: env.FISCAL_API_KEY!.trim(),
+      timeoutMs: inteiro(env, 'FISCAL_TIMEOUT_MS'),
+      retornoUrl: env.FISCAL_RETORNO_URL!.trim(),
+    }),
+    venda: Object.freeze({
+      prazoNotaFiscal: texto(env, 'VENDA_PRAZO_NOTA'),
+    }),
   })
 }

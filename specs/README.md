@@ -37,9 +37,17 @@ formato exato.
   formas diferentes, ele está subespecificado.
 - **A spec acompanha o código.** Mudou o comportamento? Atualiza a spec no mesmo
   commit.
+- **Decisão que muda vira spec nova, não reescrita da antiga.** Uma spec registra
+  o que era verdade e por quê; reescrevê-la apaga o raciocínio que estava certo
+  para o momento dela. A spec nova **supersede** — e a antiga ganha um aviso
+  apontando para ela, como a
+  [ADR-005](001-integracao-produtos-precos/plan.md#adr-005--inngest-dev-no-compose-inngest-start-documentado).
+  Vale também para requisito revogado.
 
 ## Índice
 
 | # | Spec | Status |
 |---|---|---|
 | 001 | [Integração de Produtos e Tabelas de Preço via Inngest](001-integracao-produtos-precos/spec.md) | ✅ Implementado e aceito |
+| 002 | [Integração de Venda com emissão fiscal assíncrona](002-integracao-venda/spec.md) | ✅ Implementado e aceito |
+| 003 | [Motor de workflow durável](003-motor-duravel/spec.md) | ✅ Implementado e aceito — supersede ADR-005, revoga RF-25 |

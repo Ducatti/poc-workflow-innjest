@@ -194,6 +194,13 @@ consequência assumida em [contracts/events.md](contracts/events.md#tipagem-stat
 
 ### ADR-005 — `inngest dev` no compose, `inngest start` documentado
 
+> ⚠️ **Superseded pela [ADR-018](../003-motor-duravel/plan.md#adr-018--inngest-start-como-único-modo)
+> (spec 003), em 2026-08-13.** O compose hoje sobe `inngest start` com Postgres e
+> Redis dedicados, e **RF-25 foi revogado**. O texto abaixo fica como registro do
+> que era verdade nesta fase, e continua correto para ela: o fato que mudou foi a
+> spec 002 introduzir runs que ficam **suspensas por minutos**, e nesse intervalo
+> o motor passa a ser o único lugar onde o estado da venda existe.
+
 **Decisão.** O compose sobe `inngest dev -u http://app:3000/api/inngest`. O app
 usa `INNGEST_DEV=1` e `INNGEST_BASE_URL=http://inngest:8288`.
 

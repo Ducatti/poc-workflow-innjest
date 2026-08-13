@@ -3,6 +3,11 @@ import { buildServer } from '../presentation/http/server.js'
 import { buildApp } from './container.js'
 
 const app = buildApp()
+
+// Antes de abrir a porta: sem as tabelas, a primeira venda falharia com
+// `relation "venda" does not exist` num processo que subiu "sem erro".
+await app.preparar()
+
 const server = await buildServer(app.dependencies)
 
 /**
@@ -39,4 +44,9 @@ app.dependencies.logger.info('Aplicação pronta', {
     servePath: app.config.inngest.servePath,
   },
   core: app.config.core.baseUrl,
+  emissorFiscal: {
+    baseUrl: app.config.emissorFiscal.baseUrl,
+    retornoUrl: app.config.emissorFiscal.retornoUrl,
+    prazoNotaFiscal: app.config.venda.prazoNotaFiscal,
+  },
 })

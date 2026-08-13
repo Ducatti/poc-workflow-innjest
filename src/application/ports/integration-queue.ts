@@ -1,5 +1,7 @@
 import type { CreateArtigoInput } from '../../domain/entities/artigo.js'
+import type { CreateNotaFiscalInput } from '../../domain/entities/nota-fiscal.js'
 import type { CreatePrecoInput } from '../../domain/entities/preco.js'
+import type { CreateVendaInput } from '../../domain/entities/venda.js'
 
 /**
  * Port: publicar a integração para execução assíncrona.
@@ -26,7 +28,29 @@ export interface EnfileirarPrecosInput {
   precos: readonly CreatePrecoInput[]
 }
 
+export interface EnfileirarVendaInput {
+  requestId: string
+  callbackUrl: string
+  venda: CreateVendaInput
+}
+
+/**
+ * O retorno do autorizador fiscal, publicado como sinal.
+ *
+ * Não tem `callbackUrl` nem `requestId`: não inicia workflow nenhum. Ele
+ * **acorda** uma run que já está suspensa, e a correlação é o `vendaId` — o
+ * mesmo campo que o evento de gatilho carrega.
+ */
+export interface PublicarRetornoFiscalInput {
+  vendaId: string
+  nota: CreateNotaFiscalInput
+}
+
 export interface IntegrationQueue {
   enfileirarProdutos(input: EnfileirarProdutosInput): Promise<{ eventId: string }>
   enfileirarPrecos(input: EnfileirarPrecosInput): Promise<{ eventId: string }>
+  enfileirarVenda(input: EnfileirarVendaInput): Promise<{ eventId: string }>
+  publicarRetornoFiscal(
+    input: PublicarRetornoFiscalInput
+  ): Promise<{ eventId: string }>
 }

@@ -133,9 +133,13 @@ Notação: `QUANDO <gatilho>, O SISTEMA DEVE <comportamento>`.
 
 ### 4.7 Infraestrutura
 
-- **RF-25** — `docker compose up` DEVE subir, com um comando e sem passo manual:
-  app, Inngest, Postgres, core-mock e callback-mock, com o app já sincronizado no
-  Inngest.
+- **RF-25** — ~~`docker compose up` DEVE subir, com um comando e sem passo
+  manual: app, Inngest, Postgres, core-mock e callback-mock, com o app já
+  sincronizado no Inngest.~~
+  **Revogado pela [spec 003](../003-motor-duravel/spec.md) em 2026-08-13
+  (RF-66).** O motor durável exige chaves, e chave com default é segredo
+  commitado. Hoje o `up` pede um `cp .env.example .env` antes. O resto do
+  requisito — subir tudo e sincronizar sozinho — continua valendo.
 - **RF-26** — O core-mock DEVE permitir provocar falha determinística por chave,
   para demonstrar retry e callback sem depender do core real. O callback-mock DEVE
   registrar os relatórios recebidos e permitir forçar 5xx e 4xx, para demonstrar a
@@ -207,8 +211,11 @@ com "esquecido":
 - Multi-tenant, rate limit por cliente, versionamento de contrato.
 - Substituir o domínio `Product` do template. Ele fica como referência viva do
   padrão e é o que sustenta parte da cobertura atual.
-- Inngest em modo self-hosted durável (`inngest start` + `INNGEST_POSTGRES_URI`).
-  O compose usa `inngest dev`; a variante durável fica documentada e comentada.
+- ~~Inngest em modo self-hosted durável (`inngest start` + `INNGEST_POSTGRES_URI`).
+  O compose usa `inngest dev`; a variante durável fica documentada e comentada.~~
+  **Entrou em escopo na [spec 003](../003-motor-duravel/spec.md)**, quando a spec
+  002 trouxe runs que ficam suspensas por minutos e o motor efêmero deixou de ser
+  aceitável.
 
 ## 8. Premissas
 

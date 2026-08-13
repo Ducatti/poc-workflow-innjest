@@ -7,24 +7,41 @@ import type { DatabaseProbe } from '../application/ports/database-probe.js'
 import type {
   EnfileirarPrecosInput,
   EnfileirarProdutosInput,
+  EnfileirarVendaInput,
   IntegrationQueue,
+  PublicarRetornoFiscalInput,
 } from '../application/ports/integration-queue.js'
 import type { Logger } from '../application/ports/logger.js'
 import type { ProductRepository } from '../application/ports/product.repository.js'
 import type {
+  EsperaExterna,
   StepFailure,
   StepRunner,
 } from '../application/ports/step-runner.js'
+import type {
+  BaixarEstoqueInput,
+  EstoqueRepository,
+} from '../application/ports/estoque.repository.js'
+import type {
+  EmissorFiscalGateway,
+  SolicitacaoAceita,
+} from '../application/ports/emissor-fiscal.gateway.js'
+import type { VendaRepository } from '../application/ports/venda.repository.js'
 import { EnfileirarIntegracaoPrecosUseCase } from '../application/use-cases/enfileirar-integracao-precos.usecase.js'
 import { EnfileirarIntegracaoProdutosUseCase } from '../application/use-cases/enfileirar-integracao-produtos.usecase.js'
+import { EnfileirarVendaUseCase } from '../application/use-cases/enfileirar-venda.usecase.js'
 import { GetProductUseCase } from '../application/use-cases/get-product.usecase.js'
 import { ListProductsUseCase } from '../application/use-cases/list-products.usecase.js'
+import { RegistrarRetornoFiscalUseCase } from '../application/use-cases/registrar-retorno-fiscal.usecase.js'
 import { VerificarProntidaoUseCase } from '../application/use-cases/verificar-prontidao.usecase.js'
 import type { Artigo } from '../domain/entities/artigo.js'
+import type { BaixaEstoque } from '../domain/entities/estoque.js'
 import type { RelatorioFalhas } from '../domain/entities/integracao-resultado.js'
+import type { NotaFiscal } from '../domain/entities/nota-fiscal.js'
 import type { Preco } from '../domain/entities/preco.js'
 import { createProduct, type Product } from '../domain/entities/product.js'
 import type { Sku } from '../domain/entities/sku.js'
+import type { Venda } from '../domain/entities/venda.js'
 import {
   CODIGO_ERRO_DESCONHECIDO,
   DomainError,
@@ -59,6 +76,8 @@ export const PRODUCT_FIXTURES: Product[] = [
 export interface StepRunnerSpy extends StepRunner {
   /** Ids na ordem em que foram executados. Assertar ordem é comparar strings. */
   readonly ids: string[]
+  /** Esperas registradas, para assertar sinal, correlação e prazo. */
+  readonly esperas: { id: string; espera: EsperaExterna }[]
 }
 
 /**
@@ -69,11 +88,23 @@ export interface StepRunnerSpy extends StepRunner {
  * **gateway** para falhar — como na produção — em vez de programar o runner, e a
  * conversão erro → falha fica exercitada.
  */
-export function createStepRunnerSpy(): StepRunnerSpy {
+export interface StepRunnerSpyOptions {
+  /**
+   * O que o `waitFor` devolve, por id de passo. Ausente é `null` — o caminho do
+   * prazo esgotado, que precisa ser tão fácil de testar quanto o feliz.
+   */
+  readonly sinais?: Readonly<Record<string, unknown>>
+}
+
+export function createStepRunnerSpy({
+  sinais = {},
+}: StepRunnerSpyOptions = {}): StepRunnerSpy {
   const ids: string[] = []
+  const esperas: { id: string; espera: EsperaExterna }[] = []
 
   return {
     ids,
+    esperas,
     async run(id, fn) {
       ids.push(id)
       return fn()
@@ -85,6 +116,13 @@ export function createStepRunnerSpy(): StepRunnerSpy {
       } catch (erro) {
         return { ok: false, failure: falhaDe(erro) }
       }
+    },
+    async waitFor(id, espera) {
+      ids.push(id)
+      esperas.push({ id, espera })
+      // `?? null` e não `undefined`: o contrato do port é `T | null`, e um
+      // `undefined` vazando faria o teste passar onde a produção quebraria.
+      return (sinais[id] ?? null) as never
     },
   }
 }
@@ -163,6 +201,8 @@ export function createCallbackGatewaySpy(erro?: Error): CallbackGatewaySpy {
 export interface IntegrationQueueSpy extends IntegrationQueue {
   readonly produtos: EnfileirarProdutosInput[]
   readonly precos: EnfileirarPrecosInput[]
+  readonly vendas: EnfileirarVendaInput[]
+  readonly retornosFiscais: PublicarRetornoFiscalInput[]
 }
 
 export function createIntegrationQueueSpy(
@@ -170,10 +210,14 @@ export function createIntegrationQueueSpy(
 ): IntegrationQueueSpy {
   const produtos: EnfileirarProdutosInput[] = []
   const precos: EnfileirarPrecosInput[] = []
+  const vendas: EnfileirarVendaInput[] = []
+  const retornosFiscais: PublicarRetornoFiscalInput[] = []
 
   return {
     produtos,
     precos,
+    vendas,
+    retornosFiscais,
     async enfileirarProdutos(input) {
       produtos.push(input)
       return { eventId }
@@ -181,6 +225,93 @@ export function createIntegrationQueueSpy(
     async enfileirarPrecos(input) {
       precos.push(input)
       return { eventId }
+    },
+    async enfileirarVenda(input) {
+      vendas.push(input)
+      return { eventId }
+    },
+    async publicarRetornoFiscal(input) {
+      retornosFiscais.push(input)
+      return { eventId }
+    },
+  }
+}
+
+// ─── Venda ───────────────────────────────────────────────────────────────────
+
+export interface VendaRepositorySpy extends VendaRepository {
+  readonly salvas: Venda[]
+  readonly notas: NotaFiscal[]
+}
+
+export function createVendaRepositorySpy(erro?: Error): VendaRepositorySpy {
+  const salvas: Venda[] = []
+  const notas: NotaFiscal[] = []
+
+  return {
+    salvas,
+    notas,
+    async salvar(venda) {
+      if (erro) throw erro
+      salvas.push(venda)
+    },
+    async registrarNotaFiscal(nota) {
+      if (erro) throw erro
+      notas.push(nota)
+    },
+  }
+}
+
+export interface EstoqueRepositorySpy extends EstoqueRepository {
+  /** Baixas aceitas, na ordem — `sku` e `numeroItem` de cada uma. */
+  readonly baixas: BaixarEstoqueInput[]
+}
+
+/**
+ * @param falhas mapa `sku -> erro`. A chave é a mesma que aparece no relatório,
+ *   então o cenário do teste se lê como o cenário de produção.
+ * @param saldoInicial saldo devolvido antes da baixa; o "depois" é derivado.
+ */
+export function createEstoqueRepositorySpy(
+  falhas: Record<string, Error> = {},
+  saldoInicial = 100
+): EstoqueRepositorySpy {
+  const baixas: BaixarEstoqueInput[] = []
+
+  return {
+    baixas,
+    async baixar(input): Promise<BaixaEstoque> {
+      const erro = falhas[input.sku]
+      if (erro) throw erro
+
+      baixas.push(input)
+      return {
+        sku: input.sku,
+        numeroItem: input.numeroItem,
+        quantidade: input.quantidade,
+        saldoAnterior: saldoInicial,
+        saldoAtual: saldoInicial - input.quantidade,
+        jaAplicada: false,
+      }
+    },
+  }
+}
+
+export interface EmissorFiscalGatewaySpy extends EmissorFiscalGateway {
+  readonly solicitacoes: string[]
+}
+
+export function createEmissorFiscalGatewaySpy(
+  erro?: Error
+): EmissorFiscalGatewaySpy {
+  const solicitacoes: string[] = []
+
+  return {
+    solicitacoes,
+    async solicitarEmissao(venda): Promise<SolicitacaoAceita> {
+      solicitacoes.push(venda.vendaId)
+      if (erro) throw erro
+      return { protocolo: `ENV-${venda.vendaId}` }
     },
   }
 }
@@ -232,6 +363,14 @@ export function createAppDependencies(
       logger
     ),
     enfileirarPrecos: new EnfileirarIntegracaoPrecosUseCase(
+      createIntegrationQueueSpy(),
+      logger
+    ),
+    enfileirarVenda: new EnfileirarVendaUseCase(
+      createIntegrationQueueSpy(),
+      logger
+    ),
+    registrarRetornoFiscal: new RegistrarRetornoFiscalUseCase(
       createIntegrationQueueSpy(),
       logger
     ),

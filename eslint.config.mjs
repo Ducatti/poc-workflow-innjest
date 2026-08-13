@@ -73,6 +73,9 @@ export default tseslint.config(
         Buffer: 'readonly',
         URL: 'readonly',
         console: 'readonly',
+        // O fiscal-mock devolve o veredito por webhook: a segunda perna do
+        // fluxo assíncrono é um `fetch` de saída.
+        fetch: 'readonly',
         process: 'readonly',
         setTimeout: 'readonly',
       },

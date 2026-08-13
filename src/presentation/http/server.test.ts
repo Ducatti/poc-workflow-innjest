@@ -13,6 +13,9 @@ const CONFIG = loadConfig({
   CORE_BASE_URL: 'http://core-mock:8080',
   CORE_API_KEY: 'dev-key',
   DATABASE_URL: 'postgres://poc:poc@postgres:5432/poc',
+  FISCAL_BASE_URL: 'http://fiscal-mock:8082',
+  FISCAL_API_KEY: 'dev-key',
+  FISCAL_RETORNO_URL: 'http://app:3000/integracoes/vendas/nota-fiscal',
   INNGEST_DEV: '1',
 })
 

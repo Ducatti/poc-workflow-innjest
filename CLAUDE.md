@@ -6,8 +6,8 @@ composition root.
 
 Este arquivo cobre o que não é óbvio ao olhar o código e o que costuma ser feito
 errado aqui. Estrutura e visão geral estão no [README](README.md); requisitos,
-decisões e critérios de aceite em
-[specs/001-integracao-produtos-precos/](specs/001-integracao-produtos-precos/).
+decisões e critérios de aceite em [specs/](specs/) — spec 001 (catálogo) e
+spec 002 (venda com emissão fiscal assíncrona).
 
 O repo segue **SDD**: a spec é escrita antes do código e continua sendo a fonte da
 verdade. Mudou comportamento? Atualiza a spec no mesmo commit. Convenções em
@@ -71,7 +71,8 @@ Nesta ordem. A orquestração é o valor; o resto é transporte.
 3. **Use case de orquestração**: `execute(input, steps: StepRunner)`. O `steps`
    chega no `execute()` e **não** no construtor — é capacidade de escopo da run.
    Use `steps.run()` quando a falha aborta o fluxo, `steps.tryRun()` quando a falha
-   é dado de negócio e o laço deve seguir.
+   é dado de negócio e o laço deve seguir, `steps.waitFor()` quando o fluxo depende
+   de um sinal externo (ver abaixo).
 4. **Contrato de evento** em `presentation/inngest/events.ts`, com `eventType()` +
    `staticSchema<T>()`.
 5. **Função** em `presentation/inngest/functions/`: recebe `client` e use case por
@@ -93,7 +94,41 @@ Derive de **chave de negócio**, nunca de índice de array, `Date.now()` ou UUID
 novo. O motor memoiza pelo id: id instável reexecuta o passo e repete o efeito
 colateral. Chave duplicada no payload gera id duplicado, que o motor resolve
 silenciosamente reusando o primeiro resultado — por isso duplicata é erro de
-validação (`INV-A07`), não algo deixado para o motor decidir.
+validação (`INV-A07` em artigo, `INV-V08` em venda), não algo deixado para o motor
+decidir.
+
+### Esperar por sinal externo (`steps.waitFor`)
+
+Quando o fluxo depende de um terceiro que responde **depois** — autorizador
+fiscal, aprovação humana, confirmação de pagamento:
+
+1. Declare o nome do sinal **no use case**, não em `events.ts` (ADR-010):
+   `presentation/inngest/events.ts` importa a constante para montar o `eventType`,
+   e assim os dois lados não têm como divergir. Um `waitForEvent` esperando um
+   nome e um publisher usando outro **compila** — e o sintoma é uma run pendurada
+   até o prazo.
+2. A correlação precisa existir nos **dois** eventos, no topo do `data`. Se o
+   gatilho só tem a chave aninhada (`data.venda.Venda_Id`), eleve-a
+   (`data.vendaId`) — não existe expressão de `match` que alcance o aninhado de um
+   lado e o topo do outro.
+3. `waitFor` devolve `T | null`. **Trate o `null`**: prazo esgotado é caminho de
+   negócio, não exceção. Deixar virar erro genérico troca um relatório útil por
+   uma run vermelha sem informação.
+4. O passo cujo efeito depende do sinal (baixa de estoque, envio de mercadoria)
+   vem **depois** da conferência do veredito, nunca antes.
+
+O port fala o vocabulário da aplicação (`correlacaoPor: 'vendaId'`); o adaptador
+traduz para o do motor (`match: 'data.vendaId'`). Esse prefixo é conhecimento de
+borda e não sobe para `application/`.
+
+### Idempotência é do adaptador quando o efeito é externo
+
+Passo memoizado protege **entre** requisições. Dentro de uma tentativa a função
+pode rodar de novo — `UPDATE` que efetivou com a conexão caindo antes da
+resposta. Para efeito colateral que não pode repetir (baixar estoque, cobrar),
+a defesa é uma **identidade do movimento** no próprio banco:
+`estoque_movimento (venda_id, numero_item)`, consultada antes de subtrair. Ver
+ADR-014.
 
 ### Erro de passo atravessa serialização
 
@@ -112,6 +147,23 @@ que reportar. Erro novo precisa do `code` em `CODIGOS_FALHA`, senão aparece com
 | `serve({ signingKey, baseUrl, … })` | opções no **construtor do cliente** |
 | default dev | default **cloud** — exige `isDev`/`INNGEST_DEV=1` |
 | `serveHost` | `serveOrigin` |
+
+Neste repo o motor roda em **modo durável** desde a spec 003: `inngest start` com
+Postgres e Redis dedicados, e o app com `INNGEST_DEV=0`. Consequência prática: o
+tráfego é assinado, e **chave divergente entre motor e app falha em silêncio** —
+os dois sobem saudáveis, o sync não acontece e o painel mostra zero apps.
+`docker compose up` exige `.env` de propósito (RF-25 foi revogado; ver ADR-018).
+
+`step.waitForEvent(id, { event, match, timeout })` devolve o evento ou **`null`**
+no timeout — nunca lança.
+
+### Limitação do `@inngest/test` com `waitForEvent`
+
+Não dá para devolver um passo de espera memoizado: o engine valida o evento antes
+de resolver a promise do resultado, então `event.name` sai `undefined` e qualquer
+dublê é rejeitado com `EventValidationError`. Teste até
+`executeStep('<id-da-espera>')` — que já prova que a run suspende ali — e cubra a
+retomada no nível do use case, com `createStepRunnerSpy({ sinais })`.
 
 ## Anti-padrões neste repo
 
@@ -142,6 +194,26 @@ que reportar. Erro novo precisa do `code` em `CODIGOS_FALHA`, senão aparece com
   entre `Sku: null` (preço de artigo) e um SKU.
 - **Não escreva `*/` dentro de comentário de bloco** (ex.: `specs/001-*/spec.md`).
   Fecha o comentário e o arquivo não parseia. Escreva o caminho completo.
+- **Não compare dinheiro sem arredondar a diferença.** `169.80 - 169.79` dá
+  `0.010000000000019327`, que é maior que um centavo. Use
+  `domain/validation/dinheiro.ts`.
+- **Não interpole valor em SQL.** Sempre `$1`, `$2`. E leia `NUMERIC` como string:
+  o driver não converte de propósito, para não perder precisão em silêncio.
+- **Não trate todo erro do banco como indisponibilidade.** Violação de integridade
+  (SQLSTATE classe 23) é determinística: retentar recebe a mesma recusa. Ela vira
+  `BANCO_CONFLITO`, não-retentável. Confundir as duas queima quatro tentativas e
+  manda o plantão investigar um banco saudável — foi o que a demo da spec 002
+  pegou.
+- **Não fixe no compose valor que a demo precisa ajustar.** `FISCAL_MOCK_DELAY_MS`
+  e `VENDA_PRAZO_NOTA` são `${VAR:-default}`: com valor literal, o
+  `VAR=x docker compose up -d` do roteiro não tem efeito nenhum e falha em
+  silêncio.
+- **Não confie no schema TypeBox para obrigatoriedade condicional.** "Chave de
+  acesso obrigatória quando AUTORIZADA" é regra de negócio e mora na factory; como
+  `anyOf` produziria uma mensagem de erro ilegível para quem integra.
+- **Não registre rota com prefixo terminando no recurso e caminho `'/'`.** Sai
+  `/integracoes/vendas/` no OpenAPI, com barra final, fora do padrão dos demais.
+  Use o prefixo do grupo e o caminho completo na rota.
 
 ## Verificação
 
@@ -154,13 +226,21 @@ docker compose up -d --build   # stack completo; roteiro em specs/001-*/demo.md
 ```
 
 Rode `npm run check` antes de considerar uma tarefa concluída. Comportamento de
-workflow que só se prova com o stack de pé (retry, replay, idempotência) tem
-roteiro manual em
-[specs/001-integracao-produtos-precos/demo.md](specs/001-integracao-produtos-precos/demo.md).
+workflow que só se prova com o stack de pé (retry, replay, idempotência, espera
+sobrevivendo a restart) tem roteiro manual em
+[demo 001](specs/001-integracao-produtos-precos/demo.md) e
+[demo 002](specs/002-integracao-venda/demo.md).
+
+O schema do Postgres é aplicado no boot por `app.preparar()`, não por
+`docker/postgres/init/` — aquele diretório roda uma vez só, na criação do volume,
+e quem já tem volume nunca veria tabela nova. `buildApp` continua **sem I/O**, o
+que é o que permite ao teste do composition root resolver todos os tokens sem
+banco de pé.
 
 ## Se este repo veio do template
 
 O domínio de exemplo (`Product`) segue no repo como referência viva do padrão; o
-domínio real é a integração (`Artigo`, `Sku`, `Preco`). Um terceiro adaptador de
-entrada (CLI, outra fila) entra como `presentation/<nome>/` e reaproveita os mesmos
-use cases — não duplique regra de negócio no adaptador.
+domínio real é a integração de catálogo (`Artigo`, `Sku`, `Preco`) e a venda
+(`Venda`, `NotaFiscal`, estoque). Um terceiro adaptador de entrada (CLI, outra
+fila) entra como `presentation/<nome>/` e reaproveita os mesmos use cases — não
+duplique regra de negócio no adaptador.

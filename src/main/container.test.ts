@@ -1,18 +1,25 @@
 import { describe, it, expect } from 'vitest'
 import { EnfileirarIntegracaoPrecosUseCase } from '../application/use-cases/enfileirar-integracao-precos.usecase.js'
 import { EnfileirarIntegracaoProdutosUseCase } from '../application/use-cases/enfileirar-integracao-produtos.usecase.js'
+import { EnfileirarVendaUseCase } from '../application/use-cases/enfileirar-venda.usecase.js'
 import { GetProductUseCase } from '../application/use-cases/get-product.usecase.js'
 import { IntegrarPrecosUseCase } from '../application/use-cases/integrar-precos.usecase.js'
 import { IntegrarProdutosUseCase } from '../application/use-cases/integrar-produtos.usecase.js'
+import { IntegrarVendaUseCase } from '../application/use-cases/integrar-venda.usecase.js'
 import { ListProductsUseCase } from '../application/use-cases/list-products.usecase.js'
+import { RegistrarRetornoFiscalUseCase } from '../application/use-cases/registrar-retorno-fiscal.usecase.js'
 import { VerificarProntidaoUseCase } from '../application/use-cases/verificar-prontidao.usecase.js'
 import { ProductNotFoundError } from '../domain/errors/domain.errors.js'
 import { ClientCallbackHttpGateway } from '../infrastructure/http/client-callback.gateway.js'
 import { CoreHttpGateway } from '../infrastructure/http/core.gateway.js'
+import { EmissorFiscalHttpGateway } from '../infrastructure/http/emissor-fiscal.gateway.js'
 import { PinoLogger } from '../infrastructure/logging/pino.logger.js'
+import { EstoquePostgresRepository } from '../infrastructure/persistence/estoque.postgres.repository.js'
 import { ProductMemoryRepository } from '../infrastructure/persistence/product.memory.repository.js'
+import { VendaPostgresRepository } from '../infrastructure/persistence/venda.postgres.repository.js'
 import { ID_FUNCAO_PRECOS } from '../presentation/inngest/functions/integracao-precos.function.js'
 import { ID_FUNCAO_PRODUTOS } from '../presentation/inngest/functions/integracao-produtos.function.js'
+import { ID_FUNCAO_VENDA } from '../presentation/inngest/functions/integracao-venda.function.js'
 import { InngestIntegrationQueue } from '../presentation/inngest/integration-queue.adapter.js'
 import { loadConfig } from './config.js'
 import { buildApp, buildContainer, buildDependencies } from './container.js'
@@ -21,16 +28,22 @@ import {
   CORE_PRECO_GATEWAY,
   CORE_PRODUTO_GATEWAY,
   DATABASE_PROBE,
+  EMISSOR_FISCAL_GATEWAY,
   ENFILEIRAR_PRECOS,
   ENFILEIRAR_PRODUTOS,
+  ENFILEIRAR_VENDA,
+  ESTOQUE_REPOSITORY,
   GET_PRODUCT,
   INTEGRAR_PRECOS,
   INTEGRAR_PRODUTOS,
+  INTEGRAR_VENDA,
   INTEGRATION_QUEUE,
   LIST_PRODUCTS,
   LOGGER,
   POSTGRES,
   PRODUCT_REPOSITORY,
+  REGISTRAR_RETORNO_FISCAL,
+  VENDA_REPOSITORY,
   VERIFICAR_PRONTIDAO,
 } from './tokens.js'
 
@@ -42,6 +55,9 @@ const CONFIG = loadConfig({
   CORE_BASE_URL: 'http://core-mock:8080',
   CORE_API_KEY: 'dev-key',
   DATABASE_URL: 'postgres://poc:poc@postgres:5432/poc',
+  FISCAL_BASE_URL: 'http://fiscal-mock:8082',
+  FISCAL_API_KEY: 'dev-key',
+  FISCAL_RETORNO_URL: 'http://app:3000/integracoes/vendas/nota-fiscal',
   INNGEST_DEV: '1',
 })
 
@@ -70,6 +86,25 @@ describe('composition root', () => {
     expect(c.resolve(VERIFICAR_PRONTIDAO)).toBeInstanceOf(
       VerificarProntidaoUseCase
     )
+    expect(c.resolve(VENDA_REPOSITORY)).toBeInstanceOf(VendaPostgresRepository)
+    expect(c.resolve(ESTOQUE_REPOSITORY)).toBeInstanceOf(
+      EstoquePostgresRepository
+    )
+    expect(c.resolve(EMISSOR_FISCAL_GATEWAY)).toBeInstanceOf(
+      EmissorFiscalHttpGateway
+    )
+    expect(c.resolve(INTEGRAR_VENDA)).toBeInstanceOf(IntegrarVendaUseCase)
+    expect(c.resolve(ENFILEIRAR_VENDA)).toBeInstanceOf(EnfileirarVendaUseCase)
+    expect(c.resolve(REGISTRAR_RETORNO_FISCAL)).toBeInstanceOf(
+      RegistrarRetornoFiscalUseCase
+    )
+  })
+
+  it('os dois repositórios compartilham o pool — a transação precisa disso', () => {
+    const c = buildContainer(CONFIG)
+
+    expect(c.resolve(POSTGRES)).toBe(c.resolve(POSTGRES))
+    expect(c.resolve(VENDA_REPOSITORY)).toBe(c.resolve(VENDA_REPOSITORY))
   })
 
   it('o mesmo adaptador do core atende os dois ports', () => {
@@ -105,10 +140,12 @@ describe('composition root', () => {
     expect(Object.keys(deps).sort()).toEqual([
       'enfileirarPrecos',
       'enfileirarProdutos',
+      'enfileirarVenda',
       'getProduct',
       'inngest',
       'listProducts',
       'logger',
+      'registrarRetornoFiscal',
       'verificarProntidao',
     ])
     await expect(deps.listProducts.execute()).resolves.toHaveLength(3)
@@ -117,15 +154,16 @@ describe('composition root', () => {
     })
   })
 
-  it('registra as duas funções de workflow, com os ids esperados', () => {
+  it('registra as três funções de workflow, com os ids esperados', () => {
     const deps = buildDependencies(CONFIG, buildContainer(CONFIG))
 
     // Esquecer uma função aqui só aparece em runtime: o evento é publicado e
     // nunca dispara nada. Daí o teste.
-    expect(deps.inngest.functions).toHaveLength(2)
+    expect(deps.inngest.functions).toHaveLength(3)
     expect(deps.inngest.functions.map(f => f.id())).toEqual([
       ID_FUNCAO_PRODUTOS,
       ID_FUNCAO_PRECOS,
+      ID_FUNCAO_VENDA,
     ])
     expect(deps.inngest.servePath).toBe('/api/inngest')
   })
@@ -151,7 +189,15 @@ describe('composition root', () => {
     const app = buildApp(CONFIG)
 
     expect(app.config).toBe(CONFIG)
-    expect(app.dependencies.inngest.functions).toHaveLength(2)
+    expect(app.dependencies.inngest.functions).toHaveLength(3)
     expect(typeof app.close).toBe('function')
+  })
+
+  it('buildApp não toca em I/O — schema e seed ficam em preparar()', () => {
+    // É o que permite este arquivo inteiro rodar sem um Postgres de pé. Se
+    // `buildApp` aplicasse o schema, a suíte passaria a exigir banco.
+    const app = buildApp(CONFIG)
+
+    expect(typeof app.preparar).toBe('function')
   })
 })

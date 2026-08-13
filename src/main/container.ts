@@ -7,16 +7,26 @@ import {
 } from 'tsyringe'
 import { EnfileirarIntegracaoPrecosUseCase } from '../application/use-cases/enfileirar-integracao-precos.usecase.js'
 import { EnfileirarIntegracaoProdutosUseCase } from '../application/use-cases/enfileirar-integracao-produtos.usecase.js'
+import { EnfileirarVendaUseCase } from '../application/use-cases/enfileirar-venda.usecase.js'
 import { GetProductUseCase } from '../application/use-cases/get-product.usecase.js'
 import { IntegrarPrecosUseCase } from '../application/use-cases/integrar-precos.usecase.js'
 import { IntegrarProdutosUseCase } from '../application/use-cases/integrar-produtos.usecase.js'
+import { IntegrarVendaUseCase } from '../application/use-cases/integrar-venda.usecase.js'
 import { ListProductsUseCase } from '../application/use-cases/list-products.usecase.js'
+import { RegistrarRetornoFiscalUseCase } from '../application/use-cases/registrar-retorno-fiscal.usecase.js'
 import { VerificarProntidaoUseCase } from '../application/use-cases/verificar-prontidao.usecase.js'
 import { ClientCallbackHttpGateway } from '../infrastructure/http/client-callback.gateway.js'
 import { CoreHttpGateway } from '../infrastructure/http/core.gateway.js'
+import { EmissorFiscalHttpGateway } from '../infrastructure/http/emissor-fiscal.gateway.js'
 import { PinoLogger } from '../infrastructure/logging/pino.logger.js'
+import { EstoquePostgresRepository } from '../infrastructure/persistence/estoque.postgres.repository.js'
 import { createPostgresAdapter } from '../infrastructure/persistence/postgres.pool.js'
 import { ProductMemoryRepository } from '../infrastructure/persistence/product.memory.repository.js'
+import {
+  aplicarSchema,
+  semearEstoque,
+} from '../infrastructure/persistence/schema.js'
+import { VendaPostgresRepository } from '../infrastructure/persistence/venda.postgres.repository.js'
 import type { AppDependencies } from '../presentation/http/server.js'
 import {
   createInngestClient,
@@ -30,16 +40,22 @@ import {
   CORE_PRECO_GATEWAY,
   CORE_PRODUTO_GATEWAY,
   DATABASE_PROBE,
+  EMISSOR_FISCAL_GATEWAY,
   ENFILEIRAR_PRECOS,
   ENFILEIRAR_PRODUTOS,
+  ENFILEIRAR_VENDA,
+  ESTOQUE_REPOSITORY,
   GET_PRODUCT,
   INTEGRAR_PRECOS,
   INTEGRAR_PRODUTOS,
+  INTEGRAR_VENDA,
   INTEGRATION_QUEUE,
   LIST_PRODUCTS,
   LOGGER,
   POSTGRES,
   PRODUCT_REPOSITORY,
+  REGISTRAR_RETORNO_FISCAL,
+  VENDA_REPOSITORY,
   VERIFICAR_PRONTIDAO,
 } from './tokens.js'
 
@@ -102,12 +118,33 @@ export function buildContainer(config: AppConfig): DependencyContainer {
     ),
   })
 
+  c.register(EMISSOR_FISCAL_GATEWAY, {
+    useFactory: instanceCachingFactory(
+      dc =>
+        new EmissorFiscalHttpGateway(config.emissorFiscal, dc.resolve(LOGGER))
+    ),
+  })
+
   c.register(POSTGRES, {
     useFactory: instanceCachingFactory(dc =>
       createPostgresAdapter(config.database, dc.resolve(LOGGER))
     ),
   })
   c.register(DATABASE_PROBE, { useFactory: dc => dc.resolve(POSTGRES) })
+
+  // Um pool, dois repositórios: a divisão em venda/estoque é do consumidor, e a
+  // transação da baixa precisa do mesmo `Banco` que gravou a venda.
+  c.register(VENDA_REPOSITORY, {
+    useFactory: instanceCachingFactory(
+      dc => new VendaPostgresRepository(dc.resolve(POSTGRES))
+    ),
+  })
+
+  c.register(ESTOQUE_REPOSITORY, {
+    useFactory: instanceCachingFactory(
+      dc => new EstoquePostgresRepository(dc.resolve(POSTGRES))
+    ),
+  })
 
   // ─── Adaptador Inngest ────────────────────────────────────────────────────
 
@@ -159,6 +196,35 @@ export function buildContainer(config: AppConfig): DependencyContainer {
       ),
   })
 
+  c.register(INTEGRAR_VENDA, {
+    useFactory: dc =>
+      new IntegrarVendaUseCase(
+        dc.resolve(VENDA_REPOSITORY),
+        dc.resolve(ESTOQUE_REPOSITORY),
+        dc.resolve(EMISSOR_FISCAL_GATEWAY),
+        dc.resolve(CLIENT_CALLBACK_GATEWAY),
+        dc.resolve(LOGGER),
+        () => new Date(),
+        config.venda.prazoNotaFiscal
+      ),
+  })
+
+  c.register(ENFILEIRAR_VENDA, {
+    useFactory: dc =>
+      new EnfileirarVendaUseCase(
+        dc.resolve(INTEGRATION_QUEUE),
+        dc.resolve(LOGGER)
+      ),
+  })
+
+  c.register(REGISTRAR_RETORNO_FISCAL, {
+    useFactory: dc =>
+      new RegistrarRetornoFiscalUseCase(
+        dc.resolve(INTEGRATION_QUEUE),
+        dc.resolve(LOGGER)
+      ),
+  })
+
   c.register(VERIFICAR_PRONTIDAO, {
     useFactory: dc =>
       new VerificarProntidaoUseCase(
@@ -184,6 +250,8 @@ export function buildDependencies(
     getProduct: c.resolve(GET_PRODUCT),
     enfileirarProdutos: c.resolve(ENFILEIRAR_PRODUTOS),
     enfileirarPrecos: c.resolve(ENFILEIRAR_PRECOS),
+    enfileirarVenda: c.resolve(ENFILEIRAR_VENDA),
+    registrarRetornoFiscal: c.resolve(REGISTRAR_RETORNO_FISCAL),
     verificarProntidao: c.resolve(VERIFICAR_PRONTIDAO),
     inngest: {
       client,
@@ -193,6 +261,7 @@ export function buildDependencies(
         client,
         integrarProdutos: c.resolve(INTEGRAR_PRODUTOS),
         integrarPrecos: c.resolve(INTEGRAR_PRECOS),
+        integrarVenda: c.resolve(INTEGRAR_VENDA),
         logger,
       }),
       servePath: config.inngest.servePath,
@@ -204,6 +273,14 @@ export interface App {
   config: AppConfig
   container: DependencyContainer
   dependencies: AppDependencies
+  /**
+   * Efeitos de boot que tocam em dependência externa: schema e estoque inicial.
+   *
+   * Separado de `buildApp` de propósito. Montar o grafo é síncrono e sem I/O —
+   * é o que permite ao teste do composition root resolver todos os tokens sem
+   * um Postgres de pé. Quem chama `preparar()` é o `main.ts`.
+   */
+  preparar(): Promise<void>
   /** Fecha o que precisa ser fechado no shutdown. */
   close(): Promise<void>
 }
@@ -216,6 +293,13 @@ export function buildApp(config: AppConfig = loadConfig()): App {
     config,
     container: c,
     dependencies: buildDependencies(config, c),
+    preparar: async () => {
+      const banco = c.resolve(POSTGRES)
+      const logger = c.resolve(LOGGER)
+
+      await aplicarSchema(banco, logger)
+      await semearEstoque(banco, config.database.sementeEstoque, logger)
+    },
     close: async () => {
       await c.resolve(POSTGRES).close()
     },

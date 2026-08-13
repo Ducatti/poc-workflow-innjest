@@ -1,9 +1,21 @@
 # POC — Workflow de integração com Inngest
 
-Integração de artigos/SKUs e tabelas de preço orquestrada com **Inngest**, sobre
+Integração de catálogo e de **venda de PDV** orquestrada com **Inngest**, sobre
 uma base **Fastify + TypeScript + Clean Architecture**.
 
-A POC existe para responder três perguntas, com código rodando:
+São três workflows, em dois ciclos:
+
+| Spec | Workflows | A pergunta que responde |
+|---|---|---|
+| [001](specs/001-integracao-produtos-precos/) | artigos/SKUs, tabelas de preço | dá para **empurrar** dados com durabilidade, retry inteligente e observabilidade? |
+| [002](specs/002-integracao-venda/) | venda com emissão fiscal | dá para **esperar** um terceiro responder — sem processo ocupado, sobrevivendo a restart e sem pendurar a run para sempre? |
+
+O segundo ciclo é o que exige um motor de workflow de verdade. Entre pedir o
+documento fiscal e receber a autorização passam segundos ou minutos, e nesse
+intervalo a run fica **suspensa** no servidor: nenhuma conexão aberta, nenhum
+`setTimeout`, nenhum estado perdido se o container reiniciar.
+
+As seis perguntas, com código rodando:
 
 1. **Durabilidade** — quando o 3º SKU de um lote falha, o replay reintegra só
    aquele SKU?
@@ -11,9 +23,12 @@ A POC existe para responder três perguntas, com código rodando:
    gasta e recupera sozinho?
 3. **Observabilidade** — dá para ver cada artigo e cada SKU como um passo, com
    entrada, saída e número de tentativas?
-
-Requisitos, decisões e roteiro de aceite estão em
-[specs/001-integracao-produtos-precos/](specs/001-integracao-produtos-precos/).
+4. **Espera durável** — a run suspensa sobrevive a `docker compose restart app` e
+   retoma do ponto exato?
+5. **Correlação** — o retorno da venda A acorda a run de A, com dezenas de runs
+   suspensas ao mesmo tempo?
+6. **Contingência** — quando o retorno **não** chega, a run termina reportando a
+   venda sem documento fiscal, com o estoque intacto?
 
 ## 🚀 Stack
 
@@ -22,13 +37,19 @@ Requisitos, decisões e roteiro de aceite estão em
 | **Node.js** 22 · **TypeScript** 6 | runtime e tipos |
 | **Fastify** 5 | adaptador HTTP, com OpenAPI gerado do TypeBox |
 | **Inngest** 4 | motor de workflow durável, self-hosted no Docker |
-| **Postgres** 17 | provisionado para os próximos workflows |
+| **Postgres** 17 | venda, documento fiscal e estoque — SQL puro, sem ORM |
 | **TSyringe** | DI sem decorators, wiring explícito |
 | **Pino** · **Vitest** | log estruturado e testes |
 
 ## ⚡ Quick start
 
 ```bash
+cp .env.example .env
+
+# gere as duas chaves do Inngest e cole no .env
+openssl rand -hex 16   # → INNGEST_EVENT_KEY
+openssl rand -hex 32   # → INNGEST_SIGNING_KEY
+
 docker compose up -d --build
 ```
 
@@ -38,38 +59,81 @@ docker compose up -d --build
 | Painel do Inngest | http://localhost:8288 |
 | Core falso (auditoria) | http://localhost:8080/_requests |
 | Callbacks recebidos | http://localhost:8081/_callbacks |
+| Notas emitidas | http://localhost:8082/_notas |
 
-Um comando, nenhum passo manual: o servidor do Inngest descobre as funções do app
-sozinho. Abra `/docs` e clique em **Try it out** — o exemplo publicado é uma
-requisição válida e a run passa verde.
+> **Por que o `.env` é obrigatório.** O motor roda em modo **durável**
+> (`inngest start`), que assina o tráfego com o app — e chave com valor default
+> seria segredo commitado num repo que serve de referência de padrão. Esquecer o
+> `.env` derruba o `up` nomeando a variável, em vez de subir um motor que não
+> conversa com ninguém. A decisão, com as alternativas descartadas, está na
+> [ADR-018](specs/003-motor-duravel/plan.md#adr-018--inngest-start-como-único-modo).
 
-Sobe cinco serviços, sendo dois deles os lados falsos da integração:
+Fora isso, nenhum passo manual: o Inngest descobre as funções do app sozinho, e o
+schema do banco é aplicado no boot. Abra `/docs` e clique em **Try it out** — os
+exemplos publicados são requisições válidas e as runs passam verdes.
+
+Sobe oito serviços, sendo três deles os lados falsos da integração:
 
 | | Papel | Como ajuda |
 |---|---|---|
-| `core-mock` | **destino** da integração | responde os três `/api/IntegracaoProduto/*` e **falha sob demanda** por prefixo de chave (`FAIL-` → 500, `REJECT-` → 422, `THROTTLE-` → 429), tornando os cenários de retry reproduzíveis |
-| `callback-mock` | **cliente** que originou o payload | recebe o callback de erro, **confere o corpo contra o contrato** e expõe o veredito em `contratoOk`; `/callback-fail` e `/callback-reject` exercitam a exaustão de retentativas |
+| `core-mock` | **destino** da integração de catálogo | responde os três `/api/IntegracaoProduto/*` e **falha sob demanda** por prefixo de chave (`FAIL-` → 500, `REJECT-` → 422, `THROTTLE-` → 429) |
+| `callback-mock` | **cliente** que originou o payload | recebe o callback de erro, **confere o corpo contra o contrato** e expõe o veredito em `contratoOk` |
+| `fiscal-mock` | **autorizador fiscal** | aceita a emissão com `202` e devolve o veredito **depois**, por webhook — com chave de acesso de DV válido e XML no formato real. Gatilhos: `FAIL-`, `REJECT-`, `DENEGAR-`, `SUMIR-` |
 
-Serviços separados porque são papéis opostos — juntos, davam a impressão de que o
-core recebe o callback do cliente.
+Serviços separados porque são papéis distintos — juntos, davam a impressão de que
+o core recebe o callback do cliente.
 
-Demonstração de 3 minutos, com os `curl` prontos:
-[specs/001-.../demo.md](specs/001-integracao-produtos-precos/demo.md).
+Os outros dois são a persistência do **motor**, separada da aplicação
+([ADR-019](specs/003-motor-duravel/plan.md#adr-019--postgres-e-redis-próprios-do-motor)):
+
+| | Guarda |
+|---|---|
+| `inngest-postgres` | configuração e histórico de runs |
+| `inngest-redis` | fila e estado das runs em andamento |
+
+O motor escreve a cada passo de cada run; a aplicação faz transações de venda que
+precisam de latência previsível. Compartilhar servidor faria o pico de um virar a
+lentidão do outro — e um `down -v` para limpar vendas de teste apagaria junto o
+histórico de execução que se estava tentando examinar.
+
+Demonstrações com os `curl` prontos:
+[demo 001](specs/001-integracao-produtos-precos/demo.md) ·
+[demo 002](specs/002-integracao-venda/demo.md).
 
 ### Desenvolvimento local
 
 ```bash
-cp .env.example .env
+cp .env.example .env          # e gere as duas chaves, como acima
 npm install
-docker compose up -d postgres inngest core-mock callback-mock
+
+# o motor precisa sincronizar com a SUA máquina, não com o container `app`
+INNGEST_SDK_URL=http://host.docker.internal:3000/api/inngest \
+  docker compose up -d postgres inngest inngest-postgres inngest-redis \
+                       core-mock callback-mock fiscal-mock
 npm run dev
 ```
+
+### Quando o painel mostra zero apps
+
+O modo silencioso de falhar deste setup: app saudável, motor saudável, e nada
+acontece. É quase sempre **chave divergente** entre os dois.
+
+```bash
+docker compose logs inngest | grep -i "sign\|unauthor\|sync"
+docker compose exec app printenv INNGEST_SIGNING_KEY
+docker compose exec inngest printenv INNGEST_SIGNING_KEY   # têm que bater
+```
+
+Se você mexeu no `.env` com o stack de pé, `docker compose up -d` recria só o que
+mudou — mas as duas pontas precisam ser recriadas juntas.
 
 ## 🔗 Endpoints
 
 ```bash
-POST /integracoes/produtos   # artigos + SKUs aninhados   -> 202 { requestId, eventId, artigos, skus }
-POST /integracoes/precos     # tabela de preços           -> 202 { requestId, eventId, precos }
+POST /integracoes/produtos            # artigos + SKUs aninhados  -> 202 { requestId, eventId, artigos, skus }
+POST /integracoes/precos              # tabela de preços          -> 202 { requestId, eventId, precos }
+POST /integracoes/vendas              # cupom do PDV              -> 202 { requestId, eventId, vendaId, itens }
+POST /integracoes/vendas/nota-fiscal  # webhook do autorizador    -> 202 { vendaId, status, eventId }
 
 GET  /health                 # liveness  — não toca em dependência
 GET  /health/ready           # readiness — 200 | 503 com o ping do Postgres
@@ -78,8 +142,9 @@ GET  /docs                   # OpenAPI
 GET|POST|PUT /api/inngest    # canal do motor de workflow (fora do contrato público)
 ```
 
-Contrato completo, com exemplos:
-[contracts/http-api.md](specs/001-integracao-produtos-precos/contracts/http-api.md).
+Contratos completos, com exemplos:
+[catálogo](specs/001-integracao-produtos-precos/contracts/http-api.md) ·
+[venda](specs/002-integracao-venda/contracts/http-api.md).
 
 O envelope é o payload que o cliente já produz, com dois metadados em volta:
 
@@ -98,6 +163,13 @@ O envelope é o payload que o cliente já produz, com dois metadados em volta:
 > timeout. No painel do Inngest o evento duplicado aparece com
 > *Functions triggered: —*; isso é a deduplicação, não falha de trigger. Se você
 > omitir o campo, cada envio é uma integração nova.
+>
+> **Exceto em `/integracoes/vendas`**, onde o default é o próprio `Venda_Id`.
+> Reintegrar um artigo é inofensivo; reprocessar uma venda emitiria um **segundo**
+> documento fiscal e baixaria o estoque em dobro.
+
+O envelope da venda leva um objeto, não um array — e **não tem campo de total**:
+ele é derivado dos itens, e a soma dos pagamentos precisa fechar com ele.
 
 ## 🔄 Como o workflow funciona
 
@@ -134,6 +206,45 @@ que já deu certo volta do estado gravado em vez de bater no core outra vez. Os 
 vêm de chave de negócio, nunca de índice de array ou timestamp — id instável
 reexecuta o passo e repete o efeito.
 
+### O workflow de venda espera
+
+```
+validar-venda
+persistir-venda              -> Postgres: venda + itens + pagamentos (1 transação)
+solicitar-nota-fiscal        -> POST /api/nfe/emitir  →  202, e só
+aguardar-nota-fiscal         ⏸  run SUSPENSA até o sinal correlacionado
+registrar-nota-fiscal        -> Postgres: chave de acesso, protocolo, XML
+  estoque:1:SKU-001-PRETO-M  -> baixa idempotente por item
+  estoque:2:SKU-002-UNICO
+callback-falhas              -> só se houve falha
+```
+
+O `⏸` é a razão de este ciclo existir. Entre a solicitação e a autorização não há
+processo nosso ocupado, nem conexão aberta: a run vive no servidor do Inngest e é
+acordada por um evento correlacionado pelo `Venda_Id` — publicado por um webhook
+HTTP comum, que o autorizador chama sem saber que existe motor de workflow do
+outro lado.
+
+```mermaid
+flowchart LR
+  PDV -->|POST /integracoes/vendas| HTTP[presentation/http]
+  HTTP --> I[(Inngest)]
+  I --> WF[integracao-venda]
+  WF -->|VendaRepository| PG[(Postgres)]
+  WF -->|EmissorFiscalGateway| F[fiscal-mock]
+  F -.->|POST /vendas/nota-fiscal| HTTP
+  HTTP -.->|sinal venda/nota.retornada| I
+  I -.->|acorda a run| WF
+```
+
+A capacidade de esperar desce como método do port — `StepRunner.waitFor` — pelo
+mesmo motivo que `run` e `tryRun`: `application/` não importa `inngest`, e a
+orquestração precisa continuar testável com um fake de três linhas.
+
+O prazo esgotado devolve `null`, não exceção. É o que torna a contingência um
+caminho tratado (venda gravada, sem documento fiscal, **estoque intacto**) em vez
+de uma run vermelha sem relatório.
+
 ### Política de erro
 
 | Situação | Comportamento |
@@ -146,6 +257,13 @@ reexecuta o passo e repete o efeito.
 | Artigo falha | seus SKUs **não** são enviados (entram no relatório como `ARTIGO_PAI_FALHOU`); o próximo artigo segue |
 | SKU falha | o laço continua; falha vai para o relatório |
 | Fim com qualquer falha | **um** callback no `callbackUrl`, com todas elas |
+| Venda viola invariante | não-retentável, **zero** escrita e **zero** emissão — uma venda é indivisível |
+| Emissor 5xx / 4xx | `EMISSOR_INDISPONIVEL` (retenta) / `EMISSOR_REJEITOU_EMISSAO` (não) |
+| Nota rejeitada pela SEFAZ | registrada com `cStat` e motivo, **zero** baixa de estoque, callback — e a run termina **verde**: rejeição é resposta, não defeito |
+| Prazo da nota esgota | `NOTA_FISCAL_NAO_RETORNOU`, **zero** baixa; os itens entram no relatório como `NOTA_FISCAL_NAO_EMITIDA` |
+| Item sem saldo ou sem cadastro | `ESTOQUE_INSUFICIENTE` / `SKU_SEM_ESTOQUE` — códigos distintos porque a ação corretiva é outra; o laço segue |
+| Postgres fora do ar | retentável (`BANCO_INDISPONIVEL`) |
+| Postgres recusa o dado (chave duplicada, FK, `NOT NULL`) | não-retentável (`BANCO_CONFLITO`): é determinístico, e reportar como indisponibilidade manda o plantão investigar um banco saudável |
 
 Integração em lote em que um item ruim bloqueia 499 bons é pior do que integração
 parcial reportada com precisão. A exceção é a validação, que falha inteira.
@@ -161,15 +279,15 @@ não tipo técnico:
 ```
 src/
 ├── domain/                    # camada mais interna — zero framework
-│   ├── entities/              #   Artigo, Sku, Preco, IntegracaoResultado
+│   ├── entities/              #   Artigo, Sku, Preco, Venda, NotaFiscal, Estoque
 │   ├── errors/                #   erros de domínio, sem statusCode
-│   └── validation/            #   verificações de campo compartilhadas
+│   └── validation/            #   campos compartilhados e aritmética de dinheiro
 ├── application/               # casos de uso
-│   ├── ports/                 #   StepRunner, gateways do core, callback, fila
+│   ├── ports/                 #   StepRunner, gateways, repositórios, fila
 │   └── use-cases/             #   orquestração e ingestão
 ├── infrastructure/            # adaptadores de saída (driven)
-│   ├── http/                  #   core.gateway, callback, mappers
-│   ├── persistence/           #   pool do Postgres
+│   ├── http/                  #   core, callback, emissor fiscal, mappers
+│   ├── persistence/           #   pool + schema + repositórios (SQL puro)
 │   └── logging/
 ├── presentation/              # adaptadores de entrada (driving)
 │   ├── http/                  #   controllers, rotas, schemas, presenters
@@ -179,7 +297,7 @@ src/
 docker/
 ├── core-mock/                 # destino falso da integração, zero dependência
 ├── callback-mock/             # cliente falso: recebe e confere o callback
-└── postgres/init/
+└── fiscal-mock/               # autorizador falso: aceita, e devolve por webhook
 specs/                         # SDD: requisitos, plano, tarefas, contratos
 ```
 
@@ -206,37 +324,56 @@ orquestração para o adaptador, a capacidade desce como port:
 export interface StepRunner {
   run<T>(id: string, fn: () => Promise<T>): Promise<T>
   tryRun<T>(id: string, fn: () => Promise<T>): Promise<StepOutcome<T>>
+  /** `null` quando o prazo esgota — contingência é caminho, não exceção. */
+  waitFor<T>(id: string, espera: EsperaExterna): Promise<T | null>
 }
 ```
 
 O use case recebe o runner no `execute()` — é capacidade de escopo da **run**, não
 do grafo — e orquestra; `presentation/inngest/step-runner.ts` implementa sobre
-`step.run`. Consequência prática: "artigo antes do SKU", "SKU órfão não roda" e
-"callback só se houve falha" são testáveis com um fake de três linhas, e
+`step.run` e `step.waitForEvent`. Consequência prática: "artigo antes do SKU",
+"SKU órfão não roda", "estoque só depois da nota autorizada" e "o prazo esgotou,
+reporte sem baixar" são testáveis com um fake de três linhas, e
 `presentation/inngest/` continua sendo uma pasta removível.
 
-O raciocínio completo, com as alternativas rejeitadas, está nas
-[ADRs](specs/001-integracao-produtos-precos/plan.md#3-decisões).
+A tradução de vocabulário fica na borda: o use case diz
+`correlacaoPor: 'vendaId'`, o adaptador escreve `match: 'data.vendaId'`.
+
+O raciocínio completo, com as alternativas rejeitadas, está nas ADRs:
+[001](specs/001-integracao-produtos-precos/plan.md#3-decisões) ·
+[002](specs/002-integracao-venda/plan.md#3-decisões).
 
 ## ⚙️ Variáveis de ambiente
 
-`cp .env.example .env`. As obrigatórias são `CORE_BASE_URL`, `CORE_API_KEY` e
-`DATABASE_URL` — ausência derruba o processo no boot, com o nome da variável na
-mensagem, em vez de virar `undefined` na primeira chamada ao core.
+`cp .env.example .env`. As obrigatórias são `INNGEST_EVENT_KEY`,
+`INNGEST_SIGNING_KEY`, `CORE_BASE_URL`, `CORE_API_KEY`, `DATABASE_URL`,
+`FISCAL_BASE_URL`, `FISCAL_API_KEY` e `FISCAL_RETORNO_URL` — ausência derruba o
+processo no boot, com o nome da variável na mensagem, em vez de virar `undefined`
+na primeira chamada.
 
 | | |
 |---|---|
 | `PORT`, `HOST`, `NODE_ENV`, `LOG_LEVEL` | servidor |
 | `INNGEST_DEV`, `INNGEST_BASE_URL`, `INNGEST_SERVE_PATH`, `INNGEST_APP_ID` | motor |
-| `INNGEST_EVENT_KEY`, `INNGEST_SIGNING_KEY` | só com `INNGEST_DEV=0` |
+| `INNGEST_EVENT_KEY`, `INNGEST_SIGNING_KEY` | **obrigatórias** desde a spec 003 (`INNGEST_DEV=0`) |
+| `INNGEST_SDK_URL` | só para `npm run dev` no host |
 | `CORE_BASE_URL`, `CORE_API_KEY`, `CORE_TIMEOUT_MS` | core |
 | `CALLBACK_TIMEOUT_MS` | callback (a URL vem no envelope) |
-| `DATABASE_URL` | Postgres |
+| `FISCAL_BASE_URL`, `FISCAL_API_KEY`, `FISCAL_TIMEOUT_MS` | autorizador fiscal |
+| `FISCAL_RETORNO_URL` | **para onde o emissor devolve o veredito** |
+| `VENDA_PRAZO_NOTA` | prazo da espera (`'30s'`, `'15m'`) |
+| `DATABASE_URL`, `ESTOQUE_SEED` | Postgres e o estoque inicial da demo |
 
-Apontar para o core real não exige alteração de código:
+`FISCAL_RETORNO_URL` é obrigatória de propósito: sem ela toda run ficaria suspensa
+até o prazo esperando um retorno que ninguém enviou — a falha mais cara de
+diagnosticar deste workflow, e a que menos parece uma falha.
+
+Apontar para os serviços reais não exige alteração de código:
 
 ```bash
-CORE_BASE_URL=https://core.exemplo.com CORE_API_KEY=chave docker compose up -d app
+CORE_BASE_URL=https://core.exemplo.com CORE_API_KEY=chave \
+FISCAL_BASE_URL=https://emissor.exemplo.com FISCAL_API_KEY=chave \
+  docker compose up -d app
 ```
 
 ## 📝 Scripts
@@ -262,12 +399,14 @@ Testes ao lado do código (`*.test.ts`), em quatro níveis:
 - **Adaptador** — `fetch` dublado: cada linha da tabela status → erro de domínio,
   timeout, `Retry-After`, e a garantia de que a API key não aparece em log.
 - **Workflow** — `InngestTestEngine` executa a função de verdade, verificando
-  trigger, ids de passo e memoização. O que o engine não modela (retentativa é do
-  servidor) fica no nível do use case e no roteiro de demo.
+  trigger, ids de passo e memoização. No workflow de venda, ele vai até
+  `executeStep('aguardar-nota-fiscal')` — o que, convenientemente, é a prova de
+  que a run **de fato** suspende ali. O que o engine não modela (retentativa e
+  entrega de sinal são do servidor) fica no nível do use case e no roteiro de demo.
 
 ```bash
-npm run check          # 459 testes
-npm run test:coverage  # ~99% linhas
+npm run check          # 709 testes
+npm run test:coverage  # ~98% linhas, ~94% branches
 ```
 
 ## 🔒 Contrato verificado em compilação
@@ -294,24 +433,46 @@ Duas armadilhas encontradas aqui, ambas documentadas no código:
 
 ## 🗄️ Sobre o Postgres
 
-Sobe provisionado e **não é usado** por nenhum dos dois workflows desta fase — ele
-atende os workflows seguintes. O único uso hoje é um `SELECT 1` atrás de um port,
-consumido pelo `/health/ready`: mantém credencial, rede e DNS verificados em vez
-de descobrir na primeira migration que o `DATABASE_URL` estava errado desde o
-começo.
+Na spec 001 ele subia provisionado e só respondia `SELECT 1`, com a escolha de
+ORM adiada até existir um caso de uso concreto. A venda é esse caso, e a decisão
+foi **SQL puro sobre o `pg`**, sem ORM: são seis tabelas, e as duas partes que
+importam — `ON CONFLICT DO UPDATE` para idempotência e `SELECT … FOR UPDATE` para
+o lock da baixa de estoque — são exatamente as que um ORM esconderia.
 
-Sem migrations, sem ORM, sem repositório. Escolher Drizzle, Kysely ou Prisma é
-decisão do próximo workflow, tomada com um caso de uso concreto na mão.
+```
+venda ──┬── venda_item        estoque
+        ├── venda_pagamento   estoque_movimento   ← (venda_id, numero_item)
+        └── nota_fiscal
+```
+
+O schema é aplicado **no boot**, com `CREATE TABLE IF NOT EXISTS`. Em
+`docker/postgres/init/` ele rodaria uma única vez, na criação do volume — e quem
+já tivesse o volume nunca veria as tabelas novas.
+
+A chave primária de `estoque_movimento` é a razão de a tabela existir: é a
+identidade do movimento, e é o que impede uma retentativa de baixar o mesmo item
+duas vezes. Detalhes em
+[contracts/persistencia.md](specs/002-integracao-venda/contracts/persistencia.md).
 
 ## 📌 Notas
 
-- O compose usa `inngest dev`, cujo histórico é efêmero. A variante self-hosted
-  durável (`inngest start` + `INNGEST_POSTGRES_URI`) está pronta e comentada no
-  [docker-compose.yml](docker-compose.yml).
+- O compose usa `inngest start` com Postgres e Redis dedicados: o histórico de
+  runs e as esperas em curso sobrevivem a `docker compose restart inngest`
+  ([spec 003](specs/003-motor-duravel/spec.md)). O modo efêmero `inngest dev`,
+  que era o default até então, ficou como bloco comentado no
+  [docker-compose.yml](docker-compose.yml) — dispensa chaves, ao custo de perder
+  tudo a cada restart.
 - O formato de corpo das três rotas do core é **presumido** (premissas P-01 a P-03
-  da [spec](specs/001-integracao-produtos-precos/spec.md#8-premissas)); o core
-  falso implementa a presunção. Confirmar antes do go-live.
-- Sem autenticação nos endpoints de ingestão — fora de escopo desta fase.
+  da [spec 001](specs/001-integracao-produtos-precos/spec.md#8-premissas)); o do
+  emissor fiscal também (P-10 a P-12 da
+  [spec 002](specs/002-integracao-venda/spec.md#8-premissas)). Os mocks
+  implementam a presunção. Confirmar antes do go-live.
+- Sem autenticação nos endpoints — **inclusive no webhook do retorno fiscal**
+  (premissa P-13). Em produção isso exige assinatura HMAC ou mTLS: sem elas,
+  qualquer um "autoriza" uma venda e dispara baixa de estoque.
+- O `fiscal-mock` gera chave de acesso com DV módulo 11 válido e XML no formato de
+  [docs/exemplo-nota-fiscal.xml](docs/exemplo-nota-fiscal.xml), mas sem assinatura
+  e sem valor fiscal.
 - O domínio `Product` do template segue no repo como referência viva do padrão.
 
 ## 📄 Licença

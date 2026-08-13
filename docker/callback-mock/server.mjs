@@ -21,9 +21,9 @@ const PORT = Number(process.env.PORT ?? 8081)
 /** Atrasa toda resposta. Suba acima de `CALLBACK_TIMEOUT_MS` para forçar timeout. */
 const DELAY_MS = Number(process.env.CALLBACK_MOCK_DELAY_MS ?? 0)
 
-const TIPOS_INTEGRACAO = ['ARTIGO_SKU', 'PRECO']
+const TIPOS_INTEGRACAO = ['ARTIGO_SKU', 'PRECO', 'VENDA']
 const STATUS = ['PARCIAL', 'FALHA']
-const TIPOS_ITEM = ['ARTIGO', 'SKU', 'PRECO']
+const TIPOS_ITEM = ['ARTIGO', 'SKU', 'PRECO', 'VENDA', 'ITEM', 'NOTA_FISCAL']
 
 /** Auditoria em memória, lida por `GET /_callbacks`. */
 const recebidos = []
@@ -102,6 +102,14 @@ function conferirContrato(r) {
       exigir(
         ehTextoPreenchido(f?.artigoSku),
         `falhas[${i}].artigoSku ausente num item SKU`
+      )
+    }
+    // Item de venda sem o sequencial não é localizável no cupom: dois itens do
+    // mesmo SKU ficariam indistinguíveis no relatório.
+    if (f?.tipo === 'ITEM') {
+      exigir(
+        Number.isInteger(f?.numeroItem) && f.numeroItem >= 1,
+        `falhas[${i}].numeroItem ausente ou inválido num item de venda`
       )
     }
   }

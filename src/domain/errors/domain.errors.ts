@@ -49,6 +49,18 @@ export const CODIGOS_FALHA = [
   'CALLBACK_INDISPONIVEL',
   'CALLBACK_REJEITADO',
   'ARTIGO_PAI_FALHOU',
+  // ─── Venda (spec 002) ──────────────────────────────────────────────────────
+  'VENDA_INVALIDA',
+  'NOTA_FISCAL_INVALIDA',
+  'NOTA_FISCAL_REJEITADA',
+  'NOTA_FISCAL_NAO_RETORNOU',
+  'EMISSOR_INDISPONIVEL',
+  'EMISSOR_REJEITOU_EMISSAO',
+  'ESTOQUE_INSUFICIENTE',
+  'SKU_SEM_ESTOQUE',
+  'BANCO_INDISPONIVEL',
+  'BANCO_CONFLITO',
+  'NOTA_FISCAL_NAO_EMITIDA',
   'ERRO_DESCONHECIDO',
 ] as const
 
@@ -60,6 +72,14 @@ export type CodigoFalha = (typeof CODIGOS_FALHA)[number]
  * SKU — ele não foi tentado, e a causa raiz está na mesma lista de falhas.
  */
 export const CODIGO_ARTIGO_PAI_FALHOU: CodigoFalha = 'ARTIGO_PAI_FALHOU'
+
+/**
+ * Simétrico do anterior, no workflow de venda: item cujo estoque **não** foi
+ * baixado porque a nota não chegou a ser autorizada. Sem estoque não tem baixa,
+ * e sem código próprio o cliente concluiria que o banco recusou o movimento.
+ */
+export const CODIGO_NOTA_FISCAL_NAO_EMITIDA: CodigoFalha =
+  'NOTA_FISCAL_NAO_EMITIDA'
 
 /** Fallback do codec quando a mensagem do passo não traz código reconhecível. */
 export const CODIGO_ERRO_DESCONHECIDO: CodigoFalha = 'ERRO_DESCONHECIDO'
@@ -165,6 +185,149 @@ export class CoreRejeitouIntegracaoError extends DomainError {
  */
 export class CallbackRejeitadoError extends DomainError {
   readonly code = 'CALLBACK_REJEITADO'
+
+  constructor(message: string) {
+    super(message)
+  }
+}
+
+// ─── Venda (spec 002) ────────────────────────────────────────────────────────
+
+/**
+ * A venda não passou nas invariantes. Diferente do lote de produtos, aqui a
+ * falha é única: uma venda é indivisível, então não há lista de falhas a
+ * acumular — a primeira invariante violada já recusa o documento inteiro.
+ */
+export class VendaInvalidaError extends DomainError {
+  readonly code = 'VENDA_INVALIDA'
+
+  constructor(
+    message: string,
+    readonly chave: string
+  ) {
+    super(message)
+  }
+}
+
+/** O retorno do autorizador fiscal não bate com o contrato de nota fiscal. */
+export class NotaFiscalInvalidaError extends DomainError {
+  readonly code = 'NOTA_FISCAL_INVALIDA'
+
+  constructor(
+    message: string,
+    readonly chave: string
+  ) {
+    super(message)
+  }
+}
+
+/**
+ * A SEFAZ (ou o emissor) recusou o documento. Não é falha de sistema: é
+ * resposta de negócio, e retentar manda o mesmo XML e recebe a mesma recusa.
+ */
+export class NotaFiscalRejeitadaError extends DomainError {
+  readonly code = 'NOTA_FISCAL_REJEITADA'
+
+  constructor(
+    readonly chave: string,
+    readonly motivo: string,
+    readonly codigoStatus?: string
+  ) {
+    super(
+      `Nota fiscal da venda ${chave} rejeitada${codigoStatus ? ` (${codigoStatus})` : ''}: ${motivo}`
+    )
+  }
+}
+
+/**
+ * O prazo de espera pelo retorno do autorizador esgotou.
+ *
+ * Não-retentável: reexecutar o passo não faz o autorizador responder mais
+ * rápido, e a run precisa terminar reportando a venda sem documento fiscal em
+ * vez de ficar pendurada.
+ */
+export class NotaFiscalNaoRetornouError extends DomainError {
+  readonly code = 'NOTA_FISCAL_NAO_RETORNOU'
+
+  constructor(
+    readonly chave: string,
+    readonly prazo: string
+  ) {
+    super(
+      `O autorizador fiscal não retornou a nota da venda ${chave} em ${prazo}`
+    )
+  }
+}
+
+/** O serviço de emissão não respondeu (5xx, timeout, DNS, conexão recusada). */
+export class EmissorFiscalIndisponivelError extends IndisponivelError {
+  readonly code = 'EMISSOR_INDISPONIVEL'
+}
+
+/** O serviço de emissão recusou a solicitação (4xx que não 408/429). */
+export class EmissorFiscalRejeitouError extends DomainError {
+  readonly code = 'EMISSOR_REJEITOU_EMISSAO'
+
+  constructor(message: string) {
+    super(message)
+  }
+}
+
+/**
+ * Saldo menor do que a venda consumiu. Não-retentável: o número não sobe
+ * sozinho, e a correção é reposição ou ajuste de inventário — trabalho humano.
+ */
+export class EstoqueInsuficienteError extends DomainError {
+  readonly code = 'ESTOQUE_INSUFICIENTE'
+
+  constructor(
+    readonly sku: string,
+    readonly solicitado: number,
+    readonly disponivel: number
+  ) {
+    super(
+      `Estoque insuficiente para ${sku}: solicitado ${solicitado}, disponível ${disponivel}`
+    )
+  }
+}
+
+/**
+ * O SKU vendido não existe no controle de estoque — cadastro faltando, não
+ * saldo zerado. Distinto de `EstoqueInsuficienteError` de propósito: a ação
+ * corretiva é outra, e um relatório que confunde as duas manda o operador
+ * repor um item que nunca foi cadastrado.
+ */
+export class SkuSemEstoqueError extends DomainError {
+  readonly code = 'SKU_SEM_ESTOQUE'
+
+  constructor(readonly sku: string) {
+    super(`SKU ${sku} não está cadastrado no controle de estoque`)
+  }
+}
+
+/**
+ * O banco não respondeu. Transitório por natureza — failover, pool esgotado,
+ * rede — então vale retentar, e é o motor que espera.
+ */
+export class BancoIndisponivelError extends IndisponivelError {
+  readonly code = 'BANCO_INDISPONIVEL'
+}
+
+/**
+ * O banco recusou o dado: chave duplicada, FK órfã, `NOT NULL` violado.
+ *
+ * Separado de `BancoIndisponivelError` porque a diferença é a política de
+ * retry, não a origem. Uma violação de integridade é **determinística** —
+ * retentar manda o mesmo dado e recebe a mesma recusa. Tratá-la como
+ * indisponibilidade queima quatro tentativas e ainda reporta "banco fora do ar"
+ * para um banco perfeitamente saudável, mandando o plantão investigar a coisa
+ * errada.
+ *
+ * Foi exatamente o que aconteceu na demo: o emissor falso reiniciou, reemitiu
+ * uma chave de acesso já usada, e o índice único recusou.
+ */
+export class BancoConflitoError extends DomainError {
+  readonly code = 'BANCO_CONFLITO'
 
   constructor(message: string) {
     super(message)
