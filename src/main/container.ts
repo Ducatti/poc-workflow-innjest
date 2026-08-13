@@ -85,7 +85,7 @@ export function buildContainer(config: AppConfig): DependencyContainer {
   const c = container.createChildContainer()
 
   c.register(LOGGER, {
-    useFactory: instanceCachingFactory(() => new PinoLogger()),
+    useFactory: instanceCachingFactory(() => new PinoLogger(config.logLevel)),
   })
 
   c.register(PRODUCT_REPOSITORY, {

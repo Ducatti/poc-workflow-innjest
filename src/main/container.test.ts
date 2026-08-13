@@ -52,6 +52,10 @@ import {
  * máquina de quem roda a suíte.
  */
 const CONFIG = loadConfig({
+  // Explícito porque é daqui que o `PinoLogger` tira o nível: sem isto o
+  // default 'info' vence o LOG_LEVEL=silent do vitest e um use case resolvido
+  // de verdade escreve na saída da suíte.
+  LOG_LEVEL: 'silent',
   CORE_BASE_URL: 'http://core-mock:8080',
   CORE_API_KEY: 'dev-key',
   DATABASE_URL: 'postgres://poc:poc@postgres:5432/poc',

@@ -1,4 +1,5 @@
 import { createServer } from 'node:http'
+import { criarLog } from './mock-log.mjs'
 
 /**
  * Cliente falso: recebe o callback de erro que o workflow dispara.
@@ -13,8 +14,11 @@ import { createServer } from 'node:http'
  * o relatório da perspectiva de quem consome, não só da de quem envia: um campo
  * renomeado aparece como `contratoOk: false` em vez de passar batido.
  *
- * Zero dependência, fora de `src/`: não é aplicação, não conta na cobertura.
+ * Zero dependência externa (só o `mock-log.mjs` ao lado), fora de `src/`: não é
+ * aplicação, não conta na cobertura.
  */
+
+const log = criarLog('callback-mock')
 
 const PORT = Number(process.env.PORT ?? 8081)
 
@@ -128,16 +132,23 @@ function registrar(relatorio, rota) {
     relatorio,
   })
 
-  const resumo = relatorio
-    ? `requestId=${relatorio.requestId} status=${relatorio.status} ` +
-      `integrados=${relatorio.integrados}/${relatorio.recebidos} ` +
-      `falhas=${relatorio.falhas?.length}`
-    : 'corpo ilegível'
+  const campos = relatorio
+    ? {
+        rota,
+        requestId: relatorio.requestId,
+        status: relatorio.status,
+        integrados: `${relatorio.integrados}/${relatorio.recebidos}`,
+        falhas: relatorio.falhas?.length,
+      }
+    : { rota }
 
-  console.log(
-    `[callback-mock] ${rota} ${resumo}` +
-      (problemas.length > 0 ? ` ⚠ contrato: ${problemas.join('; ')}` : ' ✓')
-  )
+  // Contrato violado é WARNING, não INFO: é o achado que a demo procura, e ele
+  // não pode sair com a mesma cara do caminho feliz.
+  if (problemas.length > 0) {
+    log.warn('relatório fora do contrato', { ...campos, problemas })
+  } else {
+    log.info('relatório recebido', campos)
+  }
 }
 
 const servidor = createServer(async (req, res) => {
@@ -186,13 +197,13 @@ const servidor = createServer(async (req, res) => {
     // 5xx → retentável: o passo gasta as 4 tentativas e a run fica vermelha.
     case '/callback-fail':
       registrar(relatorio, caminho)
-      console.log('[callback-mock] 500 /callback-fail')
+      log.warn('falha simulada', { status: 500, rota: caminho })
       return json(res, 500, { message: 'callback indisponível' })
 
     // 4xx → não-retentável: uma tentativa só, `CALLBACK_REJEITADO`.
     case '/callback-reject':
       registrar(relatorio, caminho)
-      console.log('[callback-mock] 400 /callback-reject')
+      log.warn('rejeição simulada', { status: 400, rota: caminho })
       return json(res, 400, { message: 'relatório rejeitado pelo cliente' })
 
     default:
@@ -201,14 +212,16 @@ const servidor = createServer(async (req, res) => {
 })
 
 servidor.listen(PORT, '0.0.0.0', () => {
-  console.log(`[callback-mock] ouvindo em :${PORT}`)
-  console.log(
-    '[callback-mock] rotas: POST /callback (200), /callback-fail (500), ' +
-      '/callback-reject (400); GET|DELETE /_callbacks'
-  )
-  if (DELAY_MS > 0) {
-    console.log(`[callback-mock] atraso artificial: ${DELAY_MS}ms`)
-  }
+  log.info('ouvindo', {
+    porta: PORT,
+    rotas: [
+      'POST /callback (200)',
+      'POST /callback-fail (500)',
+      'POST /callback-reject (400)',
+      'GET|DELETE /_callbacks',
+    ],
+    atrasoMs: DELAY_MS,
+  })
 })
 
 for (const sinal of ['SIGTERM', 'SIGINT']) {

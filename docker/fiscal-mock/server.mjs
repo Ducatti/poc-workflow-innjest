@@ -1,4 +1,5 @@
 import { createServer } from 'node:http'
+import { criarLog } from './mock-log.mjs'
 
 /**
  * Autorizador fiscal falso: o terceiro lado da integração.
@@ -26,9 +27,11 @@ import { createServer } from 'node:http'
  *
  * Rotas de apoio: `GET|DELETE /_notas`.
  *
- * Zero dependência, fora de `src/`: não é aplicação, não conta na cobertura e
- * não passa pelo lint de camadas.
+ * Zero dependência externa (só o `mock-log.mjs` ao lado), fora de `src/`: não é
+ * aplicação, não conta na cobertura e não passa pelo lint de camadas.
  */
+
+const log = criarLog('fiscal-mock')
 
 const PORT = Number(process.env.PORT ?? 8082)
 const API_KEY = process.env.FISCAL_API_KEY ?? 'dev-key'
@@ -293,14 +296,16 @@ async function devolverVeredito(venda, retornoUrl) {
       em: new Date().toISOString(),
     })
 
-    console.log(
-      `[fiscal-mock] retorno ${veredito.Status} venda=${veredito.Venda_Id} ` +
-        `chave=${veredito.ChaveAcesso ?? '-'} http=${resposta.status}`
-    )
+    log.info(`veredito devolvido: ${veredito.Status}`, {
+      vendaId: veredito.Venda_Id,
+      chaveAcesso: veredito.ChaveAcesso ?? null,
+      httpRetorno: resposta.status,
+    })
   } catch (erro) {
-    console.log(
-      `[fiscal-mock] falha ao devolver venda=${veredito.Venda_Id}: ${erro.message}`
-    )
+    log.error('falha ao devolver o veredito', {
+      vendaId: veredito.Venda_Id,
+      erro: erro.message,
+    })
   }
 }
 
@@ -344,14 +349,20 @@ const servidor = createServer(async (req, res) => {
 
   const gatilho = GATILHOS.find(({ marca }) => vendaId.includes(marca))
   if (gatilho) {
-    console.log(`[fiscal-mock] ${gatilho.status} emissão venda=${vendaId}`)
+    log.warn(`emissão recusada pelo gatilho ${gatilho.marca}`, {
+      status: gatilho.status,
+      vendaId,
+    })
     return json(res, gatilho.status, gatilho.corpo)
   }
 
   const protocoloEnvio = `ENV-${pad(sequencia, 6)}-${vendaId}`
-  console.log(
-    `[fiscal-mock] 202 emissão aceita venda=${vendaId} protocolo=${protocoloEnvio}`
-  )
+  log.info('emissão aceita', {
+    status: 202,
+    vendaId,
+    protocolo: protocoloEnvio,
+    autorizaEmMs: DELAY_MS,
+  })
   json(res, 202, {
     Protocolo: protocoloEnvio,
     RecebidoEm: new Date().toISOString(),
@@ -360,7 +371,7 @@ const servidor = createServer(async (req, res) => {
   // O nome do gatilho é o comportamento: a nota some, e a run espera até o
   // prazo. É o caminho de contingência do varejo, e ele existe.
   if (vendaId.includes('SUMIR-')) {
-    console.log(`[fiscal-mock] venda=${vendaId} não terá retorno (gatilho SUMIR-)`)
+    log.warn('não haverá retorno (gatilho SUMIR-)', { vendaId })
     return
   }
 
@@ -368,11 +379,14 @@ const servidor = createServer(async (req, res) => {
 })
 
 servidor.listen(PORT, '0.0.0.0', () => {
-  console.log(`[fiscal-mock] ouvindo em :${PORT}`)
-  console.log(`[fiscal-mock] atraso de autorização: ${DELAY_MS}ms`)
-  console.log(
-    `[fiscal-mock] gatilhos: ${GATILHOS.map(g => g.marca).join(', ')}, DENEGAR-, SUMIR-`
-  )
+  // O atraso sai no boot de propósito: é como a demo confere que o
+  // `FISCAL_MOCK_DELAY_MS=… docker compose up -d` pegou.
+  log.info('ouvindo', {
+    porta: PORT,
+    atrasoAutorizacaoMs: DELAY_MS,
+    comXml: COM_XML,
+    gatilhos: [...GATILHOS.map(g => g.marca), 'DENEGAR-', 'SUMIR-'],
+  })
 })
 
 for (const sinal of ['SIGTERM', 'SIGINT']) {

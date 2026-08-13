@@ -29,7 +29,7 @@ O terceiro lado da integração agora tem serviço próprio:
 > ```
 >
 > Confira que pegou — o serviço loga o valor no boot:
-> `docker compose logs fiscal-mock | grep atraso`.
+> `docker compose logs fiscal-mock | grep -o 'atrasoAutorizacaoMs":[0-9]*'`.
 
 O roteiro usa `jq` para montar payloads. Sem ele, troque por `node -e` ou edite o
 JSON à mão — nada aqui depende de `jq` em si.
@@ -179,7 +179,7 @@ O critério mais importante desta spec.
 ```bash
 # 1. atrasa a "SEFAZ" para 60s, para haver tempo de reiniciar
 FISCAL_MOCK_DELAY_MS=60000 docker compose up -d fiscal-mock
-docker compose logs fiscal-mock | grep atraso   # confirme: 60000ms
+docker compose logs fiscal-mock | grep -o 'atrasoAutorizacaoMs":[0-9]*'   # → 60000
 
 # 2. dispara e confirme no painel que está em `aguardar-nota-fiscal ⏸`
 venda VENDA-DEMO-002
@@ -209,7 +209,8 @@ E o autorizador recebeu **uma** solicitação só, apesar do restart — prova d
 `persistir-venda` e `solicitar-nota-fiscal` voltaram memoizados:
 
 ```bash
-docker compose logs fiscal-mock | grep -c "emissão aceita venda=VENDA-DEMO-002"   # → 1
+docker compose logs fiscal-mock |
+  grep '"msg":"emissão aceita"' | grep -c '"vendaId":"VENDA-DEMO-002"'   # → 1
 ```
 
 ✅ **CA-25** se: a run retomou depois do restart, uma solicitação ao emissor e
@@ -350,8 +351,8 @@ chega perto dos 5 minutos. Conte as tentativas no autorizador em vez de ficar
 olhando o painel:
 
 ```bash
-docker compose logs fiscal-mock | grep -c "500 emissão venda=FAIL-VENDA-DEMO-005"    # → 4
-docker compose logs fiscal-mock | grep -c "422 emissão venda=REJECT-VENDA-DEMO-006"  # → 1
+docker compose logs fiscal-mock | grep -c '"vendaId":"FAIL-VENDA-DEMO-005"'    # → 4
+docker compose logs fiscal-mock | grep -c '"vendaId":"REJECT-VENDA-DEMO-006"'  # → 1
 ```
 
 ```bash

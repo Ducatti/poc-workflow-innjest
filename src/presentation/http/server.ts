@@ -57,7 +57,13 @@ export interface AppDependencies {
 }
 
 export interface BuildServerOptions {
-  /** Desligue nos testes (`logger: false`) para não poluir a saída. */
+  /**
+   * Logger do Fastify — o pino **dele**, independente do port `Logger`.
+   *
+   * Desligue nos testes (`logger: false`) para não poluir a saída. Em produção
+   * quem passa as opções de formato é o `main.ts`: a escolha do formato é de
+   * infraestrutura, e `presentation/` não importa `infrastructure/`.
+   */
   logger?: FastifyServerOptions['logger']
 }
 

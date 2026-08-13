@@ -36,17 +36,43 @@ describe('PinoLogger', () => {
     }
   )
 
-  it('usa LOG_LEVEL do ambiente quando definido', () => {
-    vi.stubEnv('LOG_LEVEL', 'trace')
+  it('usa o nível recebido do composition root', () => {
+    new PinoLogger('trace')
+
+    expect(pino).toHaveBeenLastCalledWith(
+      expect.objectContaining({ level: 'trace' })
+    )
+  })
+
+  it('usa LOG_LEVEL do ambiente quando o construtor não recebe nível', () => {
+    vi.stubEnv('LOG_LEVEL', 'debug')
     new PinoLogger()
-    expect(pino).toHaveBeenLastCalledWith({ level: 'trace' })
+    expect(pino).toHaveBeenLastCalledWith(
+      expect.objectContaining({ level: 'debug' })
+    )
     vi.unstubAllEnvs()
   })
 
   it('cai para "info" quando LOG_LEVEL não está definido', () => {
     vi.stubEnv('LOG_LEVEL', undefined)
     new PinoLogger()
-    expect(pino).toHaveBeenLastCalledWith({ level: 'info' })
+    expect(pino).toHaveBeenLastCalledWith(
+      expect.objectContaining({ level: 'info' })
+    )
     vi.unstubAllEnvs()
+  })
+
+  it('constrói o pino com o formato da aplicação, não com o default', () => {
+    new PinoLogger()
+
+    // O formato em si é verificado em log-format.test.ts, contra um pino real.
+    // Aqui basta provar que as opções chegaram — foi o esquecimento que deixou
+    // metade da saída em `"level":30` e epoch.
+    expect(pino).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        formatters: { level: expect.any(Function) },
+        timestamp: expect.any(Function),
+      })
+    )
   })
 })

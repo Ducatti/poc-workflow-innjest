@@ -214,6 +214,13 @@ retomada no nível do use case, com `createStepRunnerSpy({ sinais })`.
 - **Não registre rota com prefixo terminando no recurso e caminho `'/'`.** Sai
   `/integracoes/vendas/` no OpenAPI, com barra final, fora do padrão dos demais.
   Use o prefixo do grupo e o caminho completo na rota.
+- **Não configure o formato de log só no `PinoLogger`.** A aplicação emite por
+  **dois** pinos independentes: o port `Logger` e o do Fastify (`buildServer`).
+  Mexer em um deixa as linhas de requisição no default (`"level":30`, epoch). O
+  formato é um só, em `infrastructure/logging/log-format.ts`, e quem o entrega
+  aos dois é o `main.ts` — `presentation/` não pode importar `infrastructure/`.
+  Os mocks repetem o formato em `docker/mock-log.mjs`, que é o motivo de o
+  `build.context` deles ser `./docker` e não o diretório de cada um.
 
 ## Verificação
 

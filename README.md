@@ -288,7 +288,7 @@ src/
 ├── infrastructure/            # adaptadores de saída (driven)
 │   ├── http/                  #   core, callback, emissor fiscal, mappers
 │   ├── persistence/           #   pool + schema + repositórios (SQL puro)
-│   └── logging/
+│   └── logging/               #   pino + o formato de linha da aplicação
 ├── presentation/              # adaptadores de entrada (driving)
 │   ├── http/                  #   controllers, rotas, schemas, presenters
 │   └── inngest/               #   funções de workflow, eventos, StepRunner
@@ -297,7 +297,8 @@ src/
 docker/
 ├── core-mock/                 # destino falso da integração, zero dependência
 ├── callback-mock/             # cliente falso: recebe e confere o callback
-└── fiscal-mock/               # autorizador falso: aceita, e devolve por webhook
+├── fiscal-mock/               # autorizador falso: aceita, e devolve por webhook
+└── mock-log.mjs               # formato de log dos três, igual ao do app
 specs/                         # SDD: requisitos, plano, tarefas, contratos
 ```
 
@@ -353,7 +354,7 @@ na primeira chamada.
 
 | | |
 |---|---|
-| `PORT`, `HOST`, `NODE_ENV`, `LOG_LEVEL` | servidor |
+| `PORT`, `HOST`, `NODE_ENV`, `LOG_LEVEL`, `TZ` | servidor e log |
 | `INNGEST_DEV`, `INNGEST_BASE_URL`, `INNGEST_SERVE_PATH`, `INNGEST_APP_ID` | motor |
 | `INNGEST_EVENT_KEY`, `INNGEST_SIGNING_KEY` | **obrigatórias** desde a spec 003 (`INNGEST_DEV=0`) |
 | `INNGEST_SDK_URL` | só para `npm run dev` no host |
@@ -375,6 +376,27 @@ CORE_BASE_URL=https://core.exemplo.com CORE_API_KEY=chave \
 FISCAL_BASE_URL=https://emissor.exemplo.com FISCAL_API_KEY=chave \
   docker compose up -d app
 ```
+
+### Formato de log
+
+Uma linha JSON por evento, com nível textual e instante legível:
+
+```json
+{"level":"INFO","time":"2026-08-13 10:37:25.495","pid":1,"hostname":"app","itens":8,"msg":"Schema do workflow de venda aplicado"}
+```
+
+`TRACE` · `DEBUG` · `INFO` · `WARNING` · `ERROR` · `FATAL` — `WARNING` porque o
+rótulo do pino é `warn`, e a saída fala a língua de quem lê o plantão, não a da
+biblioteca. `time` é hora local do container: `TZ` no compose, porque o formato
+não carrega offset e o default das imagens é UTC.
+
+O formato vive em [log-format.ts](src/infrastructure/logging/log-format.ts) e é
+aplicado nos **dois** pinos da aplicação — o port `Logger` e o do Fastify, que é
+independente e responde pelas linhas de requisição. Quem os une é o `main.ts`:
+`presentation/` não importa `infrastructure/`, então a escolha do formato desce
+do composition root. Os mocks repetem o formato em
+[docker/mock-log.mjs](docker/mock-log.mjs) — zero dependência, um arquivo só para
+os três, de modo que `docker compose logs` sai uniforme.
 
 ## 📝 Scripts
 
@@ -405,7 +427,7 @@ Testes ao lado do código (`*.test.ts`), em quatro níveis:
   entrega de sinal são do servidor) fica no nível do use case e no roteiro de demo.
 
 ```bash
-npm run check          # 709 testes
+npm run check          # 729 testes
 npm run test:coverage  # ~98% linhas, ~94% branches
 ```
 
