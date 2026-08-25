@@ -51,3 +51,4 @@ formato exato.
 | 001 | [Integração de Produtos e Tabelas de Preço via Inngest](001-integracao-produtos-precos/spec.md) | ✅ Implementado e aceito |
 | 002 | [Integração de Venda com emissão fiscal assíncrona](002-integracao-venda/spec.md) | ✅ Implementado e aceito |
 | 003 | [Motor de workflow durável](003-motor-duravel/spec.md) | ✅ Implementado e aceito — supersede ADR-005, revoga RF-25 |
+| 004 | [Implantação em produção na AWS (Kabum)](004-implantacao-aws/spec.md) | 🟡 Proposta — só catálogo; venda fora do escopo, sem banco de aplicação |
