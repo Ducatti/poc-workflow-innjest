@@ -22,9 +22,23 @@ const NAO_RETENTAVEIS = new Set([
   'ARTIGO_INVALIDO',
   'SKU_INVALIDO',
   'PRECO_INVALIDO',
-  // 4xx: o mesmo payload recebe a mesma recusa, do core ou do callback.
+  'VENDA_INVALIDA',
+  'NOTA_FISCAL_INVALIDA',
+  // 4xx: o mesmo payload recebe a mesma recusa, do core, do callback ou do
+  // emissor fiscal.
   'CORE_REJEITOU_INTEGRACAO',
   'CALLBACK_REJEITADO',
+  'EMISSOR_REJEITOU_EMISSAO',
+  // Vereditos de negócio. Retentar reenvia o mesmo XML e recebe a mesma recusa,
+  // e reexecutar a espera não faz a SEFAZ responder mais rápido.
+  'NOTA_FISCAL_REJEITADA',
+  'NOTA_FISCAL_NAO_RETORNOU',
+  // O saldo não sobe sozinho, e o cadastro faltando exige trabalho humano.
+  'ESTOQUE_INSUFICIENTE',
+  'SKU_SEM_ESTOQUE',
+  // Violação de integridade é determinística: o mesmo INSERT recebe a mesma
+  // recusa nas quatro tentativas.
+  'BANCO_CONFLITO',
 ])
 
 export function toInngestError(erro: unknown): Error {

@@ -7,10 +7,21 @@
  * round-trip e o tipo mentiria a partir do segundo replay.
  */
 
-export type TipoIntegracao = 'ARTIGO_SKU' | 'PRECO'
+export type TipoIntegracao = 'ARTIGO_SKU' | 'PRECO' | 'VENDA'
 
-/** Em que rota do core o item falhou. */
-export type TipoItem = 'ARTIGO' | 'SKU' | 'PRECO'
+/**
+ * Que unidade de trabalho falhou. `ARTIGO`/`SKU`/`PRECO` são rotas do core;
+ * `VENDA`, `ITEM` e `NOTA_FISCAL` são as etapas do workflow de venda — a venda
+ * em si (validação e persistência), a baixa de estoque de um item, e o
+ * documento fiscal.
+ */
+export type TipoItem =
+  | 'ARTIGO'
+  | 'SKU'
+  | 'PRECO'
+  | 'VENDA'
+  | 'ITEM'
+  | 'NOTA_FISCAL'
 
 /** Só existe relatório quando houve falha, então não há status de sucesso. */
 export type StatusIntegracao = 'PARCIAL' | 'FALHA'
@@ -20,6 +31,8 @@ export interface FalhaIntegracao {
   readonly chave: string
   /** Presente quando `tipo === 'SKU'`: o artigo pai. */
   readonly artigoSku?: string
+  /** Presente quando `tipo === 'ITEM'`: o sequencial do item dentro da venda. */
+  readonly numeroItem?: number
   readonly code: string
   readonly mensagem: string
 }

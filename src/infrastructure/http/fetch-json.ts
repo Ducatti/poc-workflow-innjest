@@ -3,6 +3,8 @@ import {
   CallbackRejeitadoError,
   CoreIndisponivelError,
   CoreRejeitouIntegracaoError,
+  EmissorFiscalIndisponivelError,
+  EmissorFiscalRejeitouError,
   type DomainError,
 } from '../../domain/errors/domain.errors.js'
 
@@ -46,6 +48,12 @@ export const ERROS_DO_CALLBACK: ErrosDeTransporte = {
   rejeitado: mensagem => new CallbackRejeitadoError(mensagem),
 }
 
+export const ERROS_DO_EMISSOR: ErrosDeTransporte = {
+  indisponivel: (mensagem, retryAfter) =>
+    new EmissorFiscalIndisponivelError(mensagem, retryAfter),
+  rejeitado: mensagem => new EmissorFiscalRejeitouError(mensagem),
+}
+
 export interface PostJsonOptions {
   url: string
   body: unknown
@@ -56,14 +64,45 @@ export interface PostJsonOptions {
   fetchImpl?: typeof fetch
 }
 
-export async function postJson({
+/**
+ * Envia e ignora o corpo de sucesso. É o caso das rotas do core e do callback:
+ * a regra de negócio não usa nada da resposta, e parsear JSON que não se lê é
+ * uma forma barata de transformar sucesso em erro.
+ */
+export async function postJson(options: PostJsonOptions): Promise<void> {
+  await enviar(options)
+}
+
+/**
+ * Envia e devolve o corpo de sucesso desserializado.
+ *
+ * Existe para o emissor fiscal, cuja resposta de aceite carrega o protocolo de
+ * recebimento — o único fio para rastrear a solicitação quando a autorização
+ * nunca volta. Corpo ausente ou ilegível devolve `null` em vez de estourar: o
+ * envio **aconteceu**, e perder o protocolo é problema de rastreabilidade, não
+ * motivo para reenviar a nota.
+ */
+export async function postJsonComResposta<T>(
+  options: PostJsonOptions
+): Promise<T | null> {
+  const resposta = await enviar(options)
+
+  try {
+    const texto = await resposta.text()
+    return texto === '' ? null : (JSON.parse(texto) as T)
+  } catch {
+    return null
+  }
+}
+
+async function enviar({
   url,
   body,
   timeoutMs,
   erros,
   headers = {},
   fetchImpl = fetch,
-}: PostJsonOptions): Promise<void> {
+}: PostJsonOptions): Promise<Response> {
   let resposta: Response
 
   try {
@@ -81,7 +120,7 @@ export async function postJson({
     )
   }
 
-  if (resposta.ok) return
+  if (resposta.ok) return resposta
 
   const detalhe = await corpoTruncado(resposta)
   const mensagem = `${resposta.status} ${resposta.statusText || ''}`.trim()

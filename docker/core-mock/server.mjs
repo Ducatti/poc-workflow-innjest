@@ -1,4 +1,5 @@
 import { createServer } from 'node:http'
+import { criarLog } from './mock-log.mjs'
 
 /**
  * Core falso para a POC.
@@ -16,9 +17,11 @@ import { createServer } from 'node:http'
  * opostos (destino da integração vs. quem originou o payload) em serviços
  * separados. Rotas de apoio: `GET|DELETE /_requests`.
  *
- * Zero dependência, fora de `src/`: não é aplicação, não conta na cobertura e não
- * passa pelo lint de camadas.
+ * Zero dependência externa (só o `mock-log.mjs` ao lado), fora de `src/`: não é
+ * aplicação, não conta na cobertura e não passa pelo lint de camadas.
  */
+
+const log = criarLog('core-mock')
 
 const PORT = Number(process.env.PORT ?? 8080)
 const API_KEY = process.env.CORE_API_KEY ?? 'dev-key'
@@ -130,17 +133,24 @@ const servidor = createServer(async (req, res) => {
 
   const gatilho = GATILHOS.find(({ marca }) => chave.includes(marca))
   if (gatilho) {
-    console.log(`[core-mock] ${gatilho.status} ${caminho} chave=${chave}`)
+    log.warn(`falha simulada pelo gatilho ${gatilho.marca}`, {
+      status: gatilho.status,
+      rota: caminho,
+      chave,
+    })
     return json(res, gatilho.status, gatilho.corpo, gatilho.headers)
   }
 
-  console.log(`[core-mock] 200 ${caminho} chave=${chave}`)
+  log.info('item integrado', { status: 200, rota: caminho, chave })
   return json(res, 200, { ok: true, recebido: chave })
 })
 
 servidor.listen(PORT, '0.0.0.0', () => {
-  console.log(`[core-mock] ouvindo em :${PORT}`)
-  console.log(`[core-mock] gatilhos: ${GATILHOS.map(g => g.marca).join(', ')}`)
+  log.info('ouvindo', {
+    porta: PORT,
+    gatilhos: GATILHOS.map(g => g.marca),
+    atrasoMs: DELAY_MS,
+  })
 })
 
 for (const sinal of ['SIGTERM', 'SIGINT']) {

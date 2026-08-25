@@ -1,9 +1,20 @@
 import 'dotenv/config'
+import { opcoesDeLog } from '../infrastructure/logging/log-format.js'
 import { buildServer } from '../presentation/http/server.js'
 import { buildApp } from './container.js'
 
 const app = buildApp()
-const server = await buildServer(app.dependencies)
+
+// Antes de abrir a porta: sem as tabelas, a primeira venda falharia com
+// `relation "venda" does not exist` num processo que subiu "sem erro".
+await app.preparar()
+
+// O Fastify tem pino próprio, separado do port `Logger`. Sem passar as opções
+// aqui, as linhas de requisição sairiam no default (`"level":30`, epoch) e a
+// saída do container teria dois formatos.
+const server = await buildServer(app.dependencies, {
+  logger: opcoesDeLog(app.config.logLevel),
+})
 
 /**
  * Shutdown ordenado: para de aceitar requisição, depois fecha o pool.
@@ -39,4 +50,9 @@ app.dependencies.logger.info('Aplicação pronta', {
     servePath: app.config.inngest.servePath,
   },
   core: app.config.core.baseUrl,
+  emissorFiscal: {
+    baseUrl: app.config.emissorFiscal.baseUrl,
+    retornoUrl: app.config.emissorFiscal.retornoUrl,
+    prazoNotaFiscal: app.config.venda.prazoNotaFiscal,
+  },
 })

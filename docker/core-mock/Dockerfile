@@ -1,9 +1,13 @@
 # Core falso da POC. Zero dependência, então nada de npm install nem build.
+#
+# O contexto de build é `./docker`, e não este diretório: o `mock-log.mjs` é
+# compartilhado pelos três mocks e precisa estar alcançável pelo COPY.
 FROM node:22-alpine
 
 WORKDIR /app
 
-COPY server.mjs ./
+COPY mock-log.mjs ./
+COPY core-mock/server.mjs ./
 
 USER node
 

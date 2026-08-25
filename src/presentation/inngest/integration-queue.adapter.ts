@@ -1,11 +1,18 @@
 import type {
   EnfileirarPrecosInput,
   EnfileirarProdutosInput,
+  EnfileirarVendaInput,
   IntegrationQueue,
+  PublicarRetornoFiscalInput,
 } from '../../application/ports/integration-queue.js'
 import type { CreateArtigoInput } from '../../domain/entities/artigo.js'
 import type { CreatePrecoInput } from '../../domain/entities/preco.js'
-import { precosRecebidos, produtosRecebidos } from './events.js'
+import {
+  precosRecebidos,
+  produtosRecebidos,
+  retornoFiscalRecebido,
+  vendaRecebida,
+} from './events.js'
 
 /** O mínimo do cliente que este adaptador usa — ver a nota em step-runner.ts. */
 export interface EventSender {
@@ -46,6 +53,36 @@ export class InngestIntegrationQueue implements IntegrationQueue {
         requestId: input.requestId,
         callbackUrl: input.callbackUrl,
         precos: input.precos as CreatePrecoInput[],
+      })
+    )
+
+    return { eventId: primeiroId(ids) }
+  }
+
+  async enfileirarVenda(
+    input: EnfileirarVendaInput
+  ): Promise<{ eventId: string }> {
+    const { ids } = await this.client.send(
+      vendaRecebida.create({
+        requestId: input.requestId,
+        callbackUrl: input.callbackUrl,
+        // A chave sobe para o topo do payload: é por ela que o retorno fiscal
+        // reencontra esta run. Ver a nota em events.ts.
+        vendaId: input.venda.Venda_Id,
+        venda: input.venda,
+      })
+    )
+
+    return { eventId: primeiroId(ids) }
+  }
+
+  async publicarRetornoFiscal(
+    input: PublicarRetornoFiscalInput
+  ): Promise<{ eventId: string }> {
+    const { ids } = await this.client.send(
+      retornoFiscalRecebido.create({
+        vendaId: input.vendaId,
+        nota: input.nota,
       })
     )
 

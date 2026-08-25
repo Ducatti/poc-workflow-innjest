@@ -315,7 +315,7 @@ curl -s -X POST localhost:3000/integracoes/produtos \
        "OrigemMercadoria":0,"Tags":[],"Skus":[{"Sku":"REJECT-070","Imagens":[]}]}]}' | jq
 
 # ~2 min depois
-docker compose logs core-mock | grep -c callback-fail          # → 4
+docker compose logs callback-mock | grep -c '"msg":"falha simulada"'   # → 4
 docker compose logs app | grep demo-ca11 | grep 'falhou após'
 ```
 
@@ -324,7 +324,8 @@ no painel, e o log do app traz:
 
 ```json
 {
-  "level": 50,
+  "level": "ERROR",
+  "time": "2026-08-13 10:42:15.336",
   "runId": "01KZEPEJGMSCESP91JP82T5W18",
   "requestId": "demo-ca11",
   "err": "CORE_INDISPONIVEL: 500 Internal Server Error — {\"message\":\"callback indisponível\"}",

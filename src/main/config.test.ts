@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { ConfigError, loadConfig } from './config.js'
+import { ConfigError, lerSementeEstoque, loadConfig } from './config.js'
 
 const MINIMO = {
   CORE_BASE_URL: 'http://core:8080',
   CORE_API_KEY: 'dev-key',
   DATABASE_URL: 'postgres://poc:poc@postgres:5432/poc',
+  FISCAL_BASE_URL: 'http://fiscal:8082',
+  FISCAL_API_KEY: 'dev-key',
+  FISCAL_RETORNO_URL: 'http://app:3000/integracoes/vendas/nota-fiscal',
 }
 
 describe('loadConfig', () => {
@@ -23,6 +26,9 @@ describe('loadConfig', () => {
     })
     expect(config.core.timeoutMs).toBe(10_000)
     expect(config.callback.timeoutMs).toBe(10_000)
+    expect(config.emissorFiscal.timeoutMs).toBe(10_000)
+    expect(config.venda.prazoNotaFiscal).toBe('15m')
+    expect(config.database.sementeEstoque).toEqual([])
   })
 
   it('lista todas as obrigatórias ausentes numa única mensagem', () => {
@@ -37,6 +43,9 @@ describe('loadConfig', () => {
         'CORE_BASE_URL',
         'CORE_API_KEY',
         'DATABASE_URL',
+        'FISCAL_BASE_URL',
+        'FISCAL_API_KEY',
+        'FISCAL_RETORNO_URL',
       ])
       expect((error as ConfigError).message).toContain('DATABASE_URL')
     }
@@ -115,5 +124,41 @@ describe('loadConfig', () => {
 
     expect(Object.isFrozen(config)).toBe(true)
     expect(Object.isFrozen(config.inngest)).toBe(true)
+    expect(Object.isFrozen(config.emissorFiscal)).toBe(true)
   })
+
+  it('remove a barra final do FISCAL_BASE_URL', () => {
+    const config = loadConfig({ ...MINIMO, FISCAL_BASE_URL: 'http://f:8082/' })
+
+    expect(config.emissorFiscal.baseUrl).toBe('http://f:8082')
+  })
+
+  it('VENDA_PRAZO_NOTA é env para a demo do timeout caber num café', () => {
+    const config = loadConfig({ ...MINIMO, VENDA_PRAZO_NOTA: '30s' })
+
+    expect(config.venda.prazoNotaFiscal).toBe('30s')
+  })
+})
+
+describe('lerSementeEstoque', () => {
+  it('interpreta a lista `sku:quantidade`', () => {
+    expect(lerSementeEstoque('SKU-A:50, SKU-B:10')).toEqual([
+      { sku: 'SKU-A', quantidade: 50 },
+      { sku: 'SKU-B', quantidade: 10 },
+    ])
+  })
+
+  it('vazio é lista vazia — a variável é opcional', () => {
+    expect(lerSementeEstoque('')).toEqual([])
+    expect(lerSementeEstoque('  ,  ')).toEqual([])
+  })
+
+  it.each(['SKU-A', 'SKU-A:abc', ':10', 'SKU-A:-1'])(
+    'derruba o boot em "%s" em vez de semear pela metade',
+    bruto => {
+      // Um seed que "não pegou" viraria SKU_SEM_ESTOQUE na primeira venda, com o
+      // sintoma a três camadas de distância da causa.
+      expect(() => lerSementeEstoque(bruto)).toThrow(/ESTOQUE_SEED inválido/)
+    }
+  )
 })

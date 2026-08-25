@@ -10,14 +10,26 @@ import { toStepRunner, type StepTools } from './step-runner.js'
  * `step.run` que executa na hora. O `esgotado` simula o estado depois de todas as
  * retentativas: o passo rejeita com o erro **serializado**, que é a forma que o
  * SDK entrega numa requisição posterior — perdendo a instância original.
+ *
+ * `evento` é o que o `waitForEvent` devolve; `null` (o default) é o prazo
+ * esgotado.
  */
-function stepFalso({ esgotado = false } = {}): StepTools & {
+function stepFalso({
+  esgotado = false,
+  evento = null,
+}: {
+  esgotado?: boolean
+  evento?: { data: unknown } | null
+} = {}): StepTools & {
   ids: string[]
+  esperas: { id: string; opts: unknown }[]
 } {
   const ids: string[] = []
+  const esperas: { id: string; opts: unknown }[] = []
 
   return {
     ids,
+    esperas,
     async run(id, fn) {
       ids.push(id)
       try {
@@ -31,6 +43,11 @@ function stepFalso({ esgotado = false } = {}): StepTools & {
           stack: (erro as Error).stack,
         }
       }
+    },
+    async waitForEvent(id, opts) {
+      ids.push(id)
+      esperas.push({ id, opts })
+      return evento
     },
   }
 }
@@ -122,11 +139,65 @@ describe('toStepRunner — tryRun', () => {
 
   it('não executa a função fora do passo', async () => {
     const fn = vi.fn(async () => 'x')
-    const step: StepTools = { run: vi.fn(async () => 'memoizado') }
+    const step: StepTools = {
+      run: vi.fn(async () => 'memoizado'),
+      waitForEvent: vi.fn(async () => null),
+    }
 
     const resultado = await toStepRunner(step).tryRun('x', fn)
 
     expect(resultado).toEqual({ ok: true, value: 'memoizado' })
     expect(fn).not.toHaveBeenCalled()
+  })
+})
+
+describe('toStepRunner — waitFor', () => {
+  const ESPERA = {
+    sinal: 'venda/nota.retornada',
+    correlacaoPor: 'vendaId',
+    prazo: '15m',
+  }
+
+  it('traduz correlacaoPor no `match` do motor, com o prefixo `data.`', async () => {
+    const step = stepFalso({ evento: { data: { vendaId: 'V-1' } } })
+
+    await toStepRunner(step).waitFor('aguardar-nota-fiscal', ESPERA)
+
+    // O prefixo é conhecimento do adaptador: o use case só sabe qual campo
+    // identifica a run. Sem ele o `match` não resolve e a espera nunca casa.
+    expect(step.esperas).toEqual([
+      {
+        id: 'aguardar-nota-fiscal',
+        opts: {
+          event: 'venda/nota.retornada',
+          match: 'data.vendaId',
+          timeout: '15m',
+        },
+      },
+    ])
+  })
+
+  it('devolve o `data` pelado — envelope do evento é detalhe de transporte', async () => {
+    const step = stepFalso({
+      evento: {
+        data: { vendaId: 'V-1', nota: { Status: 'AUTORIZADA' } },
+        // O SDK ainda entrega name/id/ts; nada disso interessa a quem esperava.
+        ...{ name: 'venda/nota.retornada', id: 'evt-1', ts: 1 },
+      },
+    })
+
+    await expect(
+      toStepRunner(step).waitFor('aguardar-nota-fiscal', ESPERA)
+    ).resolves.toEqual({ vendaId: 'V-1', nota: { Status: 'AUTORIZADA' } })
+  })
+
+  it('prazo esgotado devolve null, e não lança', async () => {
+    // É o caminho de contingência: o autorizador que não respondeu não é um
+    // defeito, é um estado que o use case precisa tratar.
+    const step = stepFalso({ evento: null })
+
+    await expect(
+      toStepRunner(step).waitFor('aguardar-nota-fiscal', ESPERA)
+    ).resolves.toBeNull()
   })
 })

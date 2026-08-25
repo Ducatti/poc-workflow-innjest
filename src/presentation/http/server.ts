@@ -6,19 +6,24 @@ import { serve } from 'inngest/fastify'
 import type { Logger } from '../../application/ports/logger.js'
 import type { EnfileirarIntegracaoPrecosUseCase } from '../../application/use-cases/enfileirar-integracao-precos.usecase.js'
 import type { EnfileirarIntegracaoProdutosUseCase } from '../../application/use-cases/enfileirar-integracao-produtos.usecase.js'
+import type { EnfileirarVendaUseCase } from '../../application/use-cases/enfileirar-venda.usecase.js'
 import type { GetProductUseCase } from '../../application/use-cases/get-product.usecase.js'
 import type { ListProductsUseCase } from '../../application/use-cases/list-products.usecase.js'
+import type { RegistrarRetornoFiscalUseCase } from '../../application/use-cases/registrar-retorno-fiscal.usecase.js'
 import type { VerificarProntidaoUseCase } from '../../application/use-cases/verificar-prontidao.usecase.js'
 import type { InngestFunctions } from '../inngest/functions/index.js'
 import { HealthController } from './controllers/health.controller.js'
 import { IntegracaoController } from './controllers/integracao.controller.js'
 import { ProductController } from './controllers/product.controller.js'
+import { VendaController } from './controllers/venda.controller.js'
 import { internalError, mapClientError, mapDomainError } from './error-mapper.js'
 import { healthRoutes } from './routes/health.routes.js'
 import { integracaoRoutes } from './routes/integracao.routes.js'
 import { productRoutes } from './routes/product.routes.js'
+import { vendaRoutes } from './routes/venda.routes.js'
 import { integracaoSharedSchemas } from './schemas/integracao.schemas.js'
 import { sharedSchemas } from './schemas/product.schemas.js'
+import { vendaSharedSchemas } from './schemas/venda.schemas.js'
 
 /**
  * O motor de workflow, recebido pronto do composition root.
@@ -45,12 +50,20 @@ export interface AppDependencies {
   getProduct: GetProductUseCase
   enfileirarProdutos: EnfileirarIntegracaoProdutosUseCase
   enfileirarPrecos: EnfileirarIntegracaoPrecosUseCase
+  enfileirarVenda: EnfileirarVendaUseCase
+  registrarRetornoFiscal: RegistrarRetornoFiscalUseCase
   verificarProntidao: VerificarProntidaoUseCase
   inngest: InngestDependencies
 }
 
 export interface BuildServerOptions {
-  /** Desligue nos testes (`logger: false`) para não poluir a saída. */
+  /**
+   * Logger do Fastify — o pino **dele**, independente do port `Logger`.
+   *
+   * Desligue nos testes (`logger: false`) para não poluir a saída. Em produção
+   * quem passa as opções de formato é o `main.ts`: a escolha do formato é de
+   * infraestrutura, e `presentation/` não importa `infrastructure/`.
+   */
   logger?: FastifyServerOptions['logger']
 }
 
@@ -93,6 +106,11 @@ export async function buildServer(
           name: 'integracoes',
           description: 'Ingestão de payloads para os workflows de integração',
         },
+        {
+          name: 'vendas',
+          description:
+            'Venda do PDV e o retorno do autorizador fiscal que a destrava',
+        },
         { name: 'products', description: 'Domínio de exemplo do template' },
       ],
     },
@@ -105,7 +123,11 @@ export async function buildServer(
 
   await app.register(fastifySwaggerUi, { routePrefix: '/docs' })
 
-  for (const schema of [...sharedSchemas, ...integracaoSharedSchemas]) {
+  for (const schema of [
+    ...sharedSchemas,
+    ...integracaoSharedSchemas,
+    ...vendaSharedSchemas,
+  ]) {
     app.addSchema(schema)
   }
 
@@ -128,11 +150,18 @@ export async function buildServer(
     deps.enfileirarProdutos,
     deps.enfileirarPrecos
   )
+  const vendaController = new VendaController(
+    deps.enfileirarVenda,
+    deps.registrarRetornoFiscal
+  )
   const healthController = new HealthController(deps.verificarProntidao)
 
   await app.register(healthRoutes(healthController))
   await app.register(productRoutes(productController), { prefix: '/products' })
   await app.register(integracaoRoutes(integracaoController), {
+    prefix: '/integracoes',
+  })
+  await app.register(vendaRoutes(vendaController), {
     prefix: '/integracoes',
   })
 

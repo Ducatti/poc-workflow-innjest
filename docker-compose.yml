@@ -1,14 +1,20 @@
-# POC de workflow de integração: app + Inngest + Postgres + os dois lados falsos
-# da integração (core de destino e cliente que recebe o callback).
+# POC de workflow de integração: app + Inngest + Postgres + os lados falsos da
+# integração (core de destino, cliente que recebe o callback e autorizador
+# fiscal).
 #
 #   docker compose up -d --build
 #   → API       http://localhost:3000/docs
 #   → Inngest   http://localhost:8288
 #   → core      http://localhost:8080/_requests
 #   → callbacks http://localhost:8081/_callbacks
+#   → notas     http://localhost:8082/_notas
 #
-# Um comando, nenhum passo manual: o servidor do Inngest descobre as funções do
-# app sozinho pelo `-u` (RF-25).
+# O motor descobre as funções do app sozinho pelo `--sdk-url`, mas o `up` exige
+# um `.env` com as chaves do Inngest — modo durável assina o tráfego (ADR-018).
+#
+# `TZ` vale para o app e para os mocks: a linha de log traz
+# `yyyy-MM-dd HH:mm:ss.SSS` sem offset, então o fuso do container precisa ser o
+# de quem lê. Sem isto a imagem cai em UTC e o horário sai três horas à frente.
 
 services:
   postgres:
@@ -21,8 +27,6 @@ services:
       - '5432:5432'
     volumes:
       - postgres-data:/var/lib/postgresql/data
-      # Cria o banco `inngest` na primeira subida (ver o bloco comentado abaixo).
-      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ['CMD-SHELL', 'pg_isready -U poc -d poc']
       interval: 5s
@@ -34,8 +38,11 @@ services:
   # Core falso: o **destino** da integração.
   core-mock:
     build:
-      context: ./docker/core-mock
+      # Contexto `./docker` para alcançar o `mock-log.mjs`, compartilhado pelos três.
+      context: ./docker
+      dockerfile: core-mock/Dockerfile
     environment:
+      TZ: ${TZ:-America/Sao_Paulo}
       PORT: 8080
       CORE_API_KEY: dev-key
       # Suba para ver o retry acontecendo com calma na UI.
@@ -49,8 +56,10 @@ services:
   # de que o core recebe o callback do cliente.
   callback-mock:
     build:
-      context: ./docker/callback-mock
+      context: ./docker
+      dockerfile: callback-mock/Dockerfile
     environment:
+      TZ: ${TZ:-America/Sao_Paulo}
       PORT: 8081
       # Suba acima de CALLBACK_TIMEOUT_MS do app para exercitar o timeout.
       CALLBACK_MOCK_DELAY_MS: 0
@@ -58,18 +67,94 @@ services:
       - '8081:8081'
     restart: unless-stopped
 
+  # Autorizador fiscal falso: aceita a solicitação (202) e devolve a nota
+  # DEPOIS, por webhook. É o serviço que faz a espera do workflow ser real —
+  # um mock síncrono provaria a coisa errada.
+  fiscal-mock:
+    build:
+      context: ./docker
+      dockerfile: fiscal-mock/Dockerfile
+    environment:
+      TZ: ${TZ:-America/Sao_Paulo}
+      PORT: 8082
+      FISCAL_API_KEY: dev-key
+      # Quanto a "SEFAZ" demora. É a janela em que a run fica suspensa.
+      # Interpolado, e não fixo, para a demo poder alargar a janela sem editar
+      # este arquivo:
+      #   FISCAL_MOCK_DELAY_MS=60000 docker compose up -d fiscal-mock
+      FISCAL_MOCK_DELAY_MS: ${FISCAL_MOCK_DELAY_MS:-3000}
+      FISCAL_MOCK_XML: ${FISCAL_MOCK_XML:-1}
+    ports:
+      - '8082:8082'
+    restart: unless-stopped
+
+  # ─── Motor de workflow, em modo durável (spec 003) ──────────────────────────
+  #
+  # Postgres e Redis PRÓPRIOS, separados dos da aplicação. O motor grava estado
+  # de run a cada passo; um pico dele não pode competir por conexão com a
+  # consulta que fecha uma venda, e um `down -v` da aplicação não pode levar o
+  # histórico de execução junto.
+
+  inngest-postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: inngest
+      POSTGRES_PASSWORD: inngest
+      POSTGRES_DB: inngest
+    volumes:
+      - inngest-postgres-data:/var/lib/postgresql/data
+    # Sem `ports`: ninguém de fora precisa falar com o estado do motor, e
+    # publicar colidiria com o 5432 da aplicação.
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U inngest -d inngest']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+
+  inngest-redis:
+    image: redis:7-alpine
+    # `appendonly`: sem ele o Redis perde a fila no restart, e aí metade da
+    # durabilidade que esta spec existe para provar iria embora junto.
+    command: ['redis-server', '--appendonly', 'yes']
+    volumes:
+      - inngest-redis-data:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
   inngest:
     image: inngest/inngest
-    # `-u` aponta para o DNS interno do compose, NÃO para localhost: dentro deste
-    # container, localhost é ele mesmo. É o erro que custa uma hora de "por que o
-    # app não sincroniza".
-    command: 'inngest dev -u http://app:3000/api/inngest'
+    # `start`, não `dev`: histórico sobrevive a restart do container (spec 003).
+    #
+    # O `--sdk-url` aponta para o DNS interno do compose, NÃO para localhost:
+    # dentro deste container, localhost é ele mesmo. É o erro que custa uma hora
+    # de "por que o app não sincroniza". Interpolado para o desenvolvimento
+    # local (`npm run dev` no host) poder apontar ao host.docker.internal.
+    command: >
+      inngest start
+      --sdk-url ${INNGEST_SDK_URL:-http://app:3000/api/inngest}
+    environment:
+      # Sem default de propósito: chave fraca em modo durável é pior do que
+      # falha no boot. O `:?` derruba o `up` com a mensagem abaixo.
+      INNGEST_EVENT_KEY: ${INNGEST_EVENT_KEY:?defina no .env — veja .env.example}
+      INNGEST_SIGNING_KEY: ${INNGEST_SIGNING_KEY:?defina no .env — veja .env.example}
+      INNGEST_POSTGRES_URI: postgres://inngest:inngest@inngest-postgres:5432/inngest?sslmode=disable
+      INNGEST_REDIS_URI: redis://inngest-redis:6379
     ports:
       - '8288:8288' # APIs, Event API e painel
       - '8289:8289' # gateway WebSocket do connect()
     depends_on:
       app:
         condition: service_started
+      inngest-postgres:
+        condition: service_healthy
+      inngest-redis:
+        condition: service_healthy
     restart: unless-stopped
 
   app:
@@ -77,15 +162,21 @@ services:
       context: .
       dockerfile: Dockerfile
     environment:
+      TZ: ${TZ:-America/Sao_Paulo}
       NODE_ENV: production
       PORT: 3000
-      LOG_LEVEL: info
+      # Vale para os dois pinos da aplicação: o port `Logger` e o do Fastify.
+      LOG_LEVEL: ${LOG_LEVEL:-info}
 
-      # Sem INNGEST_DEV=1 o SDK v4 assume modo cloud e falha por falta de chave.
-      INNGEST_DEV: 1
+      # Modo cloud (spec 003): o motor é durável e assina as requisições, então
+      # o SDK precisa validar assinatura em vez de confiar em tudo que chega.
+      INNGEST_DEV: 0
       INNGEST_BASE_URL: http://inngest:8288
       INNGEST_SERVE_PATH: /api/inngest
       INNGEST_APP_ID: poc-workflow-integracao
+      # As mesmas chaves do motor, dos dois lados do canal.
+      INNGEST_EVENT_KEY: ${INNGEST_EVENT_KEY:?defina no .env — veja .env.example}
+      INNGEST_SIGNING_KEY: ${INNGEST_SIGNING_KEY:?defina no .env — veja .env.example}
 
       # Troque por http://seu-core-real para apontar ao core de verdade (RF-27).
       CORE_BASE_URL: http://core-mock:8080
@@ -94,8 +185,25 @@ services:
 
       CALLBACK_TIMEOUT_MS: 10000
 
-      # Provisionado para os próximos workflows. Nesta fase só o /health/ready usa.
+      # Troque por http://seu-emissor-real para apontar ao autorizador de verdade.
+      FISCAL_BASE_URL: http://fiscal-mock:8082
+      FISCAL_API_KEY: dev-key
+      FISCAL_TIMEOUT_MS: 10000
+      # Para onde o emissor devolve o veredito. DNS interno do compose, não
+      # localhost: dentro do container do fiscal-mock, localhost é ele mesmo.
+      FISCAL_RETORNO_URL: http://app:3000/integracoes/vendas/nota-fiscal
+
+      # Prazo de espera pelo autorizador. Curto de propósito no compose: com o
+      # default de 15m, a demo do caminho de contingência (`SUMIR-`) seria uma
+      # pausa para o café. Interpolado para a demo poder encurtá-lo mais ainda:
+      #   VENDA_PRAZO_NOTA=45s docker compose up -d app
+      VENDA_PRAZO_NOTA: ${VENDA_PRAZO_NOTA:-2m}
+
+      # Schema do workflow de venda é aplicado no boot pelo app.
       DATABASE_URL: postgres://poc:poc@postgres:5432/poc
+      # Estoque inicial da demo, com os SKUs do payload de produtos.
+      # ON CONFLICT DO NOTHING: restart não repõe o que as vendas consumiram.
+      ESTOQUE_SEED: SKU-001-PRETO-M:50,SKU-001-PRETO-G:50,SKU-002-UNICO:10
     ports:
       - '3000:3000'
     depends_on:
@@ -104,6 +212,8 @@ services:
       core-mock:
         condition: service_started
       callback-mock:
+        condition: service_started
+      fiscal-mock:
         condition: service_started
     healthcheck:
       # `fetch` e não `http.get`: sem consumir a resposta o socket fica aberto até
@@ -123,30 +233,25 @@ services:
     restart: unless-stopped
 
 volumes:
+  # Dados da aplicação: venda, documento fiscal, estoque.
   postgres-data:
-# ─── Variante self-hosted durável ────────────────────────────────────────────
+  # Estado do motor: runs, passos, histórico. Volumes distintos de propósito —
+  # `docker compose down -v` leva os dois, mas remover um sem o outro é possível.
+  inngest-postgres-data:
+  inngest-redis-data:
+# ─── Voltar ao modo efêmero ──────────────────────────────────────────────────
 #
-# `inngest dev` é efêmero: reiniciar o container perde o histórico de runs. Para
-# durabilidade real, troque o serviço `inngest` acima por isto e ajuste o `app`:
+# Para o loop de desenvolvimento, `inngest dev` dispensa chaves e sobe sozinho —
+# ao custo de perder o histórico a cada restart. Troque o serviço `inngest` por:
 #
 #   inngest:
 #     image: inngest/inngest
-#     command: 'inngest start --sdk-url http://app:3000/api/inngest'
-#     environment:
-#       INNGEST_EVENT_KEY: ${INNGEST_EVENT_KEY:?defina no .env}
-#       INNGEST_SIGNING_KEY: ${INNGEST_SIGNING_KEY:?defina no .env}
-#       INNGEST_POSTGRES_URI: postgres://poc:poc@postgres:5432/inngest
-#       # Opcional: fila em Redis em vez de memória.
-#       # INNGEST_REDIS_URI: redis://redis:6379
+#     command: 'inngest dev -u http://app:3000/api/inngest'
 #     ports: ['8288:8288', '8289:8289']
 #     depends_on:
-#       postgres: { condition: service_healthy }
+#       app: { condition: service_started }
 #
-#   app:
-#     environment:
-#       INNGEST_DEV: 0
-#       INNGEST_EVENT_KEY: ${INNGEST_EVENT_KEY}
-#       INNGEST_SIGNING_KEY: ${INNGEST_SIGNING_KEY}
+# e ponha `INNGEST_DEV: 1` no `app`, removendo as duas chaves dele.
 #
-# Gere a signing key com `openssl rand -hex 32` (hexadecimal, número par de
-# caracteres) e ponha as duas no `.env`. Declarado fora de escopo na spec.
+# Foi o default até a spec 003, que inverteu a decisão — o raciocínio e o custo
+# assumido estão em specs/003-motor-duravel/plan.md, ADR-018.

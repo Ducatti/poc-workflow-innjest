@@ -1,4 +1,5 @@
 import type {
+  EsperaExterna,
   StepOutcome,
   StepRunner,
 } from '../../application/ports/step-runner.js'
@@ -20,6 +21,15 @@ import { decodeFailure } from './failure-codec.js'
  */
 export interface StepTools {
   run(id: string, fn: () => Promise<unknown>): Promise<unknown>
+  /**
+   * `null` no timeout — o motor devolve o evento ou nada, nunca lança. É por
+   * isso que o port expõe `T | null` em vez de exceção: a espera que estoura é
+   * um caminho de negócio, não um defeito.
+   */
+  waitForEvent(
+    id: string,
+    opts: { event: string; match: string; timeout: string }
+  ): Promise<{ data: unknown } | null>
 }
 
 /**
@@ -60,6 +70,30 @@ export function toStepRunner(step: StepTools): StepRunner {
         // StepError serializado, não a instância original — daí o decode.
         return { ok: false, failure: decodeFailure(erro) }
       }
+    },
+
+    /**
+     * Traduz a espera do vocabulário da aplicação para o do motor.
+     *
+     * Duas traduções, ambas de borda:
+     *
+     * - `correlacaoPor: 'vendaId'` vira `match: 'data.vendaId'`. O `match` do
+     *   Inngest é uma expressão sobre o payload do evento, e conhecer esse
+     *   prefixo é trabalho do adaptador — o use case só sabe qual campo
+     *   identifica a run.
+     * - O evento recebido vira o `data` pelado. O envelope (`name`, `id`, `ts`)
+     *   é metadado do transporte e não interessa a quem esperava.
+     */
+    async waitFor<T>(id: string, espera: EsperaExterna): Promise<T | null> {
+      const evento = await step.waitForEvent(id, {
+        event: espera.sinal,
+        match: `data.${espera.correlacaoPor}`,
+        timeout: espera.prazo,
+      })
+
+      return evento === null || evento === undefined
+        ? null
+        : (evento.data as T)
     },
   }
 }

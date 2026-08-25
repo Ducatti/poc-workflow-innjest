@@ -10,9 +10,15 @@ import { buildServer } from './server.js'
  * schemas e error handler via `app.inject()`, sem abrir porta.
  */
 const CONFIG = loadConfig({
+  // `logger: false` cala o Fastify, mas não o port `Logger` — este vem do
+  // container, e o nível dele sai daqui.
+  LOG_LEVEL: 'silent',
   CORE_BASE_URL: 'http://core-mock:8080',
   CORE_API_KEY: 'dev-key',
   DATABASE_URL: 'postgres://poc:poc@postgres:5432/poc',
+  FISCAL_BASE_URL: 'http://fiscal-mock:8082',
+  FISCAL_API_KEY: 'dev-key',
+  FISCAL_RETORNO_URL: 'http://app:3000/integracoes/vendas/nota-fiscal',
   INNGEST_DEV: '1',
 })
 
